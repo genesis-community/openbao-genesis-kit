@@ -160,7 +160,7 @@ params:
 
 - `seal` - Seals the OpenBAO cluster.
 
-- `unseal` - Unseals every node of the OpenBAO cluster. It uses the shares a deploy hands over, then the copy in the deploying vault, and otherwise prompts for them, which is where holders enter their decrypted shares. After a holder-mode init, the first unseal also creates the `secret` KV v2 mount.
+- `unseal` - Unseals every node of the OpenBAO cluster. It uses the shares a deploy hands over, then the copy in the deploying vault, and otherwise prompts for them, which is where holders enter their decrypted shares. After a holder-mode init, the first unseal also creates the `secret` KV v2 mount. It does that only when the `safe` target named after the environment reports the same `cluster_id` as a node, so the mount never lands in another vault, and it then records the job as done at `<secrets_base>vault/seal/secret-mount` in the deploying vault. The unseal that runs without BOSH does the same.
 
 ## Unseal Key Custody
 

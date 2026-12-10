@@ -11,6 +11,7 @@ use Genesis::UI qw/prompt_for_password/;
 
 use parent qw(Genesis::Hook::Addon);
 use JSON::PP;
+use POSIX ();
 use File::Basename qw(dirname);
 require(dirname(__FILE__) . '/_seal_custody.pm');
 
@@ -69,7 +70,7 @@ sub perform {
 	info("");
 	if (!@sealed) {
 		info("#G{+ All OpenBAO nodes are unsealed}");
-		$self->_ensure_secret_mount;
+		$self->_ensure_secret_mount([ map { $_->{ip} } @$nodes ]);
 		return $self->done(1);
 	}
 
@@ -273,18 +274,29 @@ sub _seal_status {
 # _ensure_secret_mount - finish a holder-mode init once the cluster is open {{{
 # A holder-mode init leaves the cluster sealed, so the secret KV v2 mount and
 # the handshake that `safe init` makes do not exist until the first unseal.
-# The deploying vault's handoff record marks such a cluster. Without one, or
-# without a token, this does nothing. Returns 1 when the mount exists.
+# The deploying vault's handoff record marks such a cluster, and a record of
+# its own at vault/seal/secret-mount marks the job done, so the handoff
+# record is never rewritten. The mount is made through the safe target named
+# after the environment, so this first checks that the target reaches this
+# cluster, by comparing its sys/health cluster_id with a node's. Takes the
+# node addresses. Returns 1 when the mount exists.
 sub _ensure_secret_mount {
-	my ($self) = @_;
-	my $name = $self->env->name;
+	my ($self, $ips) = @_;
+	my $name  = $self->env->name;
+	my $vault = eval { $self->vault } or return 0;
+	my $base  = eval { $self->env->secrets_base() } or return 0;
 
-	my $handoff = eval { $self->env->secrets_base() . 'vault/seal/handoff' };
-	return 0 unless $handoff && eval { $self->vault->has($handoff) };
+	return 0 unless eval { $vault->has($base . 'vault/seal/handoff') };
+	return 1 if eval { $vault->has($base . 'vault/seal/secret-mount') };
 
-	my (undef, $auth_rc) = run({ stderr => 0 }, 'safe', '-T', $name, 'auth', 'status');
-	unless ($auth_rc == 0) {
-		info("#Y{!} Not authenticated to OpenBAO, so its #C{secret} mount was not checked.");
+	my $make = "safe -T $name vault secrets enable -path=secret kv-v2";
+	my ($target) = Service::Vault->can('find_by_target') ? eval { Service::Vault->find_by_target($name) } : ();
+	my $target_base = Genesis::Hook::Openbao::SealCustody::url_base(scalar(eval { $target->url }));
+	my $target_id   = defined($target_base) ? _cluster_id($self->_health_at($target_base)) : undef;
+	my ($node_id)   = grep { defined } map { _cluster_id($self->_node_health($_)) } @{ $ips // [] };
+	unless (defined($target_id) && defined($node_id) && $target_id eq $node_id) {
+		info("#Y{!} The safe target #C{%s} does not reach this cluster, or could not be checked, so its #C{secret} mount was left alone.", $name);
+		info("  Point it at a node with #G{genesis %s do target}, then run #G{genesis %s do unseal} again, or create the mount with #G{%s}.", $name, $name, $make);
 		return 0;
 	}
 
@@ -292,20 +304,37 @@ sub _ensure_secret_mount {
 	my $mounts = $rc == 0 ? eval { JSON::PP::decode_json($out) } : undef;
 	unless (ref($mounts) eq 'HASH') {
 		info("#Y{!} Could not list the OpenBAO mounts, so the #C{secret} mount was not checked.");
+		info("  Authenticate with #G{genesis %s do target}, then run #G{genesis %s do unseal} again.", $name, $name);
 		return 0;
 	}
-	return 1 if exists $mounts->{'secret/'};
 
-	info("Creating the #C{secret} KV v2 mount, which a holder-mode init leaves for the first unseal...");
-	my (undef, $enable_rc) = run({ stderr => 0 }, 'safe', '-T', $name, 'vault', 'secrets', 'enable', '-path=secret', 'kv-v2');
-	unless ($enable_rc == 0) {
-		info("#R{x} Could not create the #C{secret} mount. Create it with #G{safe -T %s vault secrets enable -path=secret kv-v2}.", $name);
-		return 0;
+	unless (exists $mounts->{'secret/'}) {
+		info("Creating the #C{secret} KV v2 mount, which a holder-mode init leaves for the first unseal...");
+		my (undef, $enable_rc) = run({ stderr => 0 }, 'safe', '-T', $name, 'vault', 'secrets', 'enable', '-path=secret', 'kv-v2');
+		unless ($enable_rc == 0) {
+			info("#R{x} Could not create the #C{secret} mount. Create it with #G{%s}.", $make);
+			return 0;
+		}
+		my (undef, $knock_rc) = run({ stderr => 0 }, 'safe', '-T', $name, 'set', 'secret/handshake', 'knock=knock');
+		info("#Y{!} Could not write #C{secret/handshake}.") unless $knock_rc == 0;
+		info("  #G{+} Created the #C{secret} mount");
 	}
-	my (undef, $knock_rc) = run({ stderr => 0 }, 'safe', '-T', $name, 'set', 'secret/handshake', 'knock=knock');
-	info("#Y{!} Could not write #C{secret/handshake}.") unless $knock_rc == 0;
-	info("  #G{+} Created the #C{secret} mount");
+
+	eval {
+		$vault->set_path($base . 'vault/seal/secret-mount', {
+			mounted_at => POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime),
+			mounted_by => 'openbao unseal',
+		});
+		1;
+	} or info("#Y{!} Could not record the mount as done, so the next unseal checks it again.");
 	return 1;
+}
+
+sub _cluster_id {
+	my ($health) = @_;
+	return undef unless ref($health) eq 'HASH';
+	my $id = $health->{cluster_id};
+	return defined($id) && !ref($id) && length($id) ? $id : undef;
 }
 # }}}
 
@@ -412,7 +441,7 @@ sub _pause { sleep($_[1]) }
 # _node_health - fetch a single node's sys/health document {{{
 sub _node_health {
 	my ($self, $ip) = @_;
-	return $self->_health_at("https://$ip");
+	return $self->_health_at(Genesis::Hook::Openbao::SealCustody::node_url($ip));
 }
 
 # _health_at - fetch the sys/health document at a base URL {{{
@@ -471,6 +500,7 @@ sub _unseal_single_target {
 
 		if ($unseal_rc == 0) {
 			info("#G{+ OpenBAO unsealed successfully!}");
+			$self->_ensure_secret_mount(\@target_hosts);
 			info("");
 			run({ interactive => 1 }, 'safe', '-T', $env->name, 'status');
 			return $self->done(1);
@@ -489,7 +519,8 @@ sub _unseal_single_target {
 	info("");
 	info("Please enter the unseal keys when prompted:");
 
-	run({ interactive => 1 }, 'safe', '-T', $env->name, 'unseal');
+	my (undef, $manual_rc) = run({ interactive => 1 }, 'safe', '-T', $env->name, 'unseal');
+	$self->_ensure_secret_mount(\@target_hosts) if ($manual_rc // 1) == 0;
 
 	return $self->done();
 }

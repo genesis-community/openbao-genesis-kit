@@ -56,8 +56,19 @@ sub get {
 sub has {
 	my ($self, $path) = @_;
 	push @{ $self->{checks} }, $path;
-	return $self->{handoff} && $path eq '/secret/lab/openbao/vault/seal/handoff' ? 1 : 0;
+	return 1 if $self->{handoff} && $path eq '/secret/lab/openbao/vault/seal/handoff';
+	return 1 if $self->{mounted} && $path eq '/secret/lab/openbao/vault/seal/secret-mount';
+	return 0;
 }
+sub set_path {
+	my ($self, $path, $data) = @_;
+	push @{ $self->{writes} }, [ $path, $data ];
+	return $data;
+}
+
+package MockTarget;
+sub new { bless { url => $_[1] }, $_[0] }
+sub url { $_[0]{url} }
 
 package main;
 
@@ -615,24 +626,36 @@ sub drive_mount {
 	no warnings 'redefine', 'once';
 	local $ENV{OPENBAO_ACTIVE_WAIT} = 0;
 	local *Genesis::Hook::Addon::Openbao::Unseal::read_json_from = sub {
-		return ( { Tables => [ { Rows => [ { ips => '10.0.20.5' } ] } ] }, 0 );
+		return $o{no_bosh} ? ( undef, 1 ) : ( { Tables => [ { Rows => [ { ips => '10.0.20.5' } ] } ] }, 0 );
 	};
+	my $target_url = $o{target_url} // 'https://10.0.20.5';
+	local *Service::Vault::find_by_target = sub { return ( MockTarget->new($target_url) ) };
+	my %ids = ( '10.0.20.5' => 'cluster-a', '10.0.99.9' => 'cluster-b' );
 	my $sealed = 1;
 	my $calls  = install_run( sub {
 		my ($cmd) = @_;
 		return ( JSON::PP::encode_json( { sealed => $sealed ? JSON::PP::true : JSON::PP::false } ), 0 ) if $cmd =~ m{sys/seal-status};
 		if ( $cmd =~ m{sys/unseal} ) { $sealed = 0; return ( JSON::PP::encode_json( { sealed => JSON::PP::false } ), 0 ) }
-		return ( JSON::PP::encode_json( { sealed => JSON::PP::false, standby => JSON::PP::false } ), 0 ) if $cmd =~ m{sys/health};
-		return ( '', $o{auth_rc} // 0 ) if $cmd =~ /^safe -T \S+ auth status$/;
-		return ( $o{mounts} // '{"sys/":{},"identity/":{}}', 0 ) if $cmd =~ /^safe -T \S+ vault secrets list -format=json$/;
+		if ( $cmd =~ m{https://([\d.]+)(?::\d+)?/v1/sys/health} ) {
+			return ( '', 7 ) unless $ids{$1};
+			return ( JSON::PP::encode_json( { sealed => JSON::PP::false, standby => JSON::PP::false, cluster_id => $ids{$1} } ), 0 );
+		}
+		return ( JSON::PP::encode_json( { sealed => JSON::PP::true } ), 2 ) if $cmd =~ /^safe -T \S+ vault status -format=json$/;
+		if ( $cmd =~ /^safe -T \S+ unseal$/ ) { $sealed = 0; return ( '', 0 ) }
+		return ( $o{mounts} // '{"sys/":{},"identity/":{}}', $o{list_rc} // 0 ) if $cmd =~ /^safe -T \S+ vault secrets list -format=json$/;
 		return ( '', 0 ) if $cmd =~ /^safe -T \S+ vault secrets enable /;
 		return ( '', 0 ) if $cmd =~ /^safe -T \S+ set secret\/handshake /;
+		return ( '', 0 ) if $cmd =~ /^safe -T \S+ status$/;
 		return ( '', 1 );
 	} );
-	my $self = build_self( seal_keys => ['HANDEDKEYONE'], vault => MockVault->new( handoff => $o{handoff} ) );
-	my $result = $self->perform;
-	return { result => $result, calls => $calls };
+	my $vault  = MockVault->new( handoff => $o{handoff}, mounted => $o{mounted} );
+	my $self   = build_self( seal_keys => ['HANDEDKEYONE'], vault => $vault );
+	$self->{allow_prompts} = 0;
+	my $result = $o{no_bosh} ? $self->_unseal_single_target : $self->perform;
+	return { result => $result, calls => $calls, vault => $vault };
 }
+
+sub mount_calls { grep { $_->{cmd} =~ /vault secrets|set secret\/handshake/ } @{ $_[0]{calls} } }
 
 subtest 'unseal creates the secret mount a holder-mode init left for it' => sub {
 	my $r = drive_mount( handoff => 1 );
@@ -641,11 +664,19 @@ subtest 'unseal creates the secret mount a holder-mode init left for it' => sub 
 	is( scalar @enable, 1, 'enables one mount' );
 	is_deeply( $enable[0]{args}, [ 'safe', '-T', 'lab-openbao', 'vault', 'secrets', 'enable', '-path=secret', 'kv-v2' ], 'a KV v2 mount at secret/' );
 	ok( ( grep { $_->{cmd} eq 'safe -T lab-openbao set secret/handshake knock=knock' } @{ $r->{calls} } ), 'writes the handshake safe init would have written' );
+	is_deeply( [ map { $_->[0] } @{ $r->{vault}{writes} // [] } ], ['/secret/lab/openbao/vault/seal/secret-mount'],
+		'records that the mount is done at its own path, and never rewrites the handoff record' );
 };
 
-subtest 'unseal leaves an existing secret mount alone' => sub {
+subtest 'unseal leaves an existing secret mount alone and records it' => sub {
 	my $r = drive_mount( handoff => 1, mounts => '{"secret/":{"type":"kv"},"sys/":{}}' );
 	ok( !( grep { $_->{cmd} =~ /vault secrets enable|set secret\/handshake/ } @{ $r->{calls} } ), 'creates nothing' );
+	is( scalar @{ $r->{vault}{writes} // [] }, 1, 'records the mount as done' );
+};
+
+subtest 'unseal checks no mount once the record says it is done' => sub {
+	my $r = drive_mount( handoff => 1, mounted => 1 );
+	is( scalar( mount_calls($r) ), 0, 'lists and creates nothing' );
 };
 
 subtest 'unseal touches no mount without a handoff record' => sub {
@@ -653,10 +684,26 @@ subtest 'unseal touches no mount without a handoff record' => sub {
 	ok( !( grep { $_->{cmd} =~ /^safe / } @{ $r->{calls} } ), 'makes no safe call at all' );
 };
 
-subtest 'unseal does not try to mount without a token' => sub {
-	my $r = drive_mount( handoff => 1, auth_rc => 1 );
-	ok( !( grep { $_->{cmd} =~ /vault secrets/ } @{ $r->{calls} } ), 'lists and creates nothing' );
+subtest 'unseal creates no mount when it cannot list the mounts' => sub {
+	my $r = drive_mount( handoff => 1, list_rc => 2 );
+	ok( !( grep { $_->{cmd} =~ /vault secrets enable/ } @{ $r->{calls} } ), 'creates nothing' );
+	ok( !$r->{vault}{writes}, 'records nothing' );
 	is( $r->{result}, 1, 'still reports the unseal a success' );
+};
+
+subtest 'unseal creates no mount through a safe target that reaches another cluster' => sub {
+	for my $url ( 'https://10.0.99.9', 'https://10.0.77.7' ) {
+		my $r = drive_mount( handoff => 1, target_url => $url );
+		is( scalar( mount_calls($r) ), 0, "lists and creates nothing through $url" );
+		ok( !$r->{vault}{writes}, 'records nothing' );
+		is( $r->{result}, 1, 'still reports the unseal a success' );
+	}
+};
+
+subtest 'the single-target unseal also creates the secret mount' => sub {
+	my $r = drive_mount( handoff => 1, no_bosh => 1 );
+	is( $r->{result}, 1, 'reports success' );
+	ok( ( grep { $_->{cmd} =~ /vault secrets enable -path=secret kv-v2/ } @{ $r->{calls} } ), 'creates the mount' );
 };
 
 # --- never the in-cluster copy ---------------------------------------------------------
@@ -706,7 +753,6 @@ subtest '_resolve_seal_keys skips a deploying vault with this cluster\'s cluster
 subtest '_unseal_single_target takes the env-name target as the cluster address' => sub {
 	no strict 'refs';
 	no warnings 'redefine', 'once';
-	package MockTarget { sub new { bless { url => $_[1] }, $_[0] } sub url { $_[0]{url} } }
 	local *Service::Vault::find_by_target = sub { return ( MockTarget->new('https://10.0.20.5') ) };
 
 	my @stdin;
