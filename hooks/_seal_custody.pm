@@ -374,6 +374,36 @@ sub _expand_static_ip {
 }
 # }}}
 
+# name_target - point a safe alias at a node, keeping the current target {{{
+# `safe target URL ALIAS` also makes ALIAS safe's current target.  When a
+# repo names no secrets provider, Genesis checks the current target before
+# every command and stops when it is sealed, so an alias left current on a
+# new cluster stops every later command, the do unseal init prints among
+# them.  This asks safe for its current target first, the way Genesis
+# does, with VAULT_ADDR and SAFE_TARGET cleared, names the node, and then
+# makes that target current again.  When there was none, or it was the
+# alias itself, the fallback, the deploying vault, becomes current.
+#
+# Takes the caller's run, so its tests see each command.  Returns the exit
+# code of the command that names the node, and the target that is current
+# afterwards, or undef when none could be made current.
+sub name_target {
+	my ($run, $alias, $url, $fallback) = @_;
+	my %clear = (env => { VAULT_ADDR => '', SAFE_TARGET => '' }, stderr => 0);
+
+	my ($json) = $run->({ %clear }, 'safe', 'target', '--json');
+	my $was = eval { JSON::PP::decode_json($json // '') };
+	my $before = ref($was) eq 'HASH' ? ($was->{name} || $was->{url}) : undef;
+
+	my (undef, $rc) = $run->({ %clear }, 'safe', 'target', '--no-strongbox', $url, '-k', $alias);
+
+	my $back = defined($before) && $before ne $alias ? $before : $fallback;
+	return ($rc // 1, undef) unless defined($back) && $back =~ /\S/;
+	my (undef, $back_rc) = $run->({ %clear }, 'safe', 'target', $back);
+	return ($rc // 1, defined($back_rc) && $back_rc == 0 ? $back : undef);
+}
+# }}}
+
 # read_secret - read a secret from a vault, and say why a read did not finish {{{
 # Returns the secret, or undef when nothing is stored there, and a second
 # value that is undef for a read that finished, 'denied' when the vault

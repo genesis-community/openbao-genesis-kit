@@ -102,12 +102,20 @@ sub perform {
 	my $provider = $self->_deploying_vault_ready( $dest, \@ips ) or return $self->done(0);
 
 	info("Attempting to #Y{initialize} OpenBAO via node $ip");
-	my ( undef, $target_rc ) =
-		run( { stderr => 0 }, 'safe', 'target', '--no-strongbox', "https://$ip", '-k', $env->name );
+	# Naming the cluster must not leave it safe's current target: Genesis
+	# checks that target before every command, so a sealed cluster there
+	# stops the next one, the do unseal printed below among them.
+	my $fallback = eval { $provider->name };
+	my ( $target_rc, $current ) = Genesis::Hook::Openbao::SealCustody::name_target(
+		sub { run(@_) }, $env->name, "https://$ip", $fallback
+	);
 	if ( $target_rc != 0 ) {
 		info("#R{Refusing to initialize OpenBAO:} could not point the safe target #C{%s} at $ip.", $env->name);
 		return $self->done(0);
 	}
+	info( "#Y{!} Could not make the deploying vault safe's current target again. Run #G{safe target %s} before the next genesis command.",
+		$fallback // '<deploying vault>' )
+		unless defined $current;
 
 	return $holder_mode
 		? $self->_init_holders( $ip, $provider, $dest, $holders, Genesis::Hook::Openbao::SealCustody::seal_threshold($threshold) )

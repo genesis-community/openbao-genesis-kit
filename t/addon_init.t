@@ -139,6 +139,10 @@ sub drive {
 			$answer = @$answer > 1 ? shift(@$answer) : $answer->[0] if ref($answer) eq 'ARRAY';
 			return defined($answer) ? ( $answer, 0, '' ) : ( '', 7, '' );
 		}
+		if ( $cmd eq 'safe target --json' ) {
+			return ( '', 0, '' ) unless defined $o{current_target};
+			return ( JSON::PP::encode_json( { name => $o{current_target} } ), 0, '' );
+		}
 		return ( '', 0, '' ) if $cmd =~ /^safe target /;
 		return ( $init_out, $o{init_rc} // 0, $o{init_err} // '' ) if $cmd =~ /^safe -T \S+ init\b/;
 		if ( $cmd =~ m{-X PUT .*https://[\d.]+/v1/sys/init$} ) {
@@ -192,6 +196,21 @@ sub drive {
 }
 
 sub init_calls { grep { $_->{cmd} =~ /^safe -T \S+ init\b/ || $_->{cmd} =~ m{-X PUT .*sys/init} } @{ $_[0]{calls} } }
+
+# target_calls - the safe target commands a run made, in order
+sub target_calls { map { $_->{cmd} } grep { $_->{cmd} =~ /^safe target / } @{ $_[0]{calls} } }
+
+subtest 'init names the cluster in safe and puts back the current target' => sub {
+	my $r = drive( current_target => 'ocfp-lab-mgmt', provider => MockProvider->new( name => 'mgmt-vault' ) );
+	my @targets = target_calls($r);
+	ok( ( grep { m{^safe target --no-strongbox https://10\.0\.1\.7 -k lab-openbao$} } @targets ), 'points the env alias at the node' );
+	is( $targets[-1], 'safe target ocfp-lab-mgmt', 'and then makes the earlier target current again' );
+};
+
+subtest 'init makes the deploying vault current when the env alias was' => sub {
+	my $r = drive( current_target => 'lab-openbao', provider => MockProvider->new( name => 'mgmt-vault' ) );
+	is( ( target_calls($r) )[-1], 'safe target mgmt-vault', 'never leaves the sealed cluster current' );
+};
 
 # Every argv element of every command and every vault call, as text.
 sub all_argv {

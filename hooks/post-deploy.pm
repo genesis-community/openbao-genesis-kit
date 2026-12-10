@@ -13,6 +13,9 @@ use Genesis qw/info run/;
 # It works with OpenBAO unchanged since the APIs are compatible.
 use Service::Vault;
 use JSON::PP;
+use File::Basename qw(dirname);
+
+require(dirname(__FILE__) . '/_seal_custody.pm');
 
 # init - Initialize the hook {{{
 sub init {
@@ -411,11 +414,17 @@ sub _ensure_target {
 		my $data = JSON::PP::decode_json($bosh_out);
 		my @ips = map {$_->{ips}} @{$data->{Tables}[0]{Rows}};
 
+		# Naming the cluster must not make it safe's current target, which
+		# Genesis checks before every command.
+		my $fallback = eval { $self->env->vault->name };
 		foreach my $ip (@ips) {
-			my (undef, $target_rc) = run({ stderr => 0 },
-				'safe', 'target', '--no-strongbox', "https://$ip", '-k', $ENV{GENESIS_ENVIRONMENT}
+			my ($target_rc, $current) = Genesis::Hook::Openbao::SealCustody::name_target(
+				sub { run(@_) }, $ENV{GENESIS_ENVIRONMENT}, "https://$ip", $fallback
 			);
-			last if $target_rc == 0;
+			next unless $target_rc == 0;
+			info("#Y{!} Could not make the deploying vault safe's current target again. Run #G{safe target %s} before the next genesis command.", $fallback // '<deploying vault>')
+				unless defined $current;
+			last;
 		}
 	};
 }
