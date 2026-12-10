@@ -8,6 +8,9 @@ BEGIN {push @INC, $ENV{GENESIS_LIB} ? $ENV{GENESIS_LIB} : $ENV{HOME}.'/.genesis/
 use parent qw(Genesis::Hook::Check);
 
 use Genesis qw/info/;
+use File::Basename qw(dirname);
+
+require(dirname(__FILE__) . '/_seal_custody.pm');
 
 sub init {
   my ($class, %ops) = @_;
@@ -37,6 +40,21 @@ sub perform {
       $ok = 0;
     } else {
       $self->check_result(1);
+    }
+  }
+
+  # Holder mode: each unseal share is encrypted to a named holder's PGP key at
+  # init, so a malformed holder list is refused before anything is deployed.
+  my $holders   = $self->env->lookup('params.seal_holders');
+  my $threshold = $self->env->lookup('params.seal_threshold');
+  if (defined($holders) || defined($threshold)) {
+    $self->start_check('seal-holders');
+    my @errors = Genesis::Hook::Openbao::SealCustody::seal_holder_errors($holders, $threshold);
+    if (@errors) {
+      $self->check_result('seal-holders', 'failed', join("; ", @errors));
+      $ok = 0;
+    } else {
+      $self->check_result('seal-holders', 'passed');
     }
   }
 
