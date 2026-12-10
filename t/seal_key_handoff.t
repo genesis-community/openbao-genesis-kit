@@ -232,6 +232,20 @@ package MockService {
 	sub name { 'mgmt-vault' }
 	sub get  { my ( $self, $path ) = @_; push @{ $self->{reads} }, $path; return $self->{data} }
 	sub has  { my ( $self, $path ) = @_; push @{ $self->{checks} }, $path; return $self->{handoff} && $path =~ m{vault/seal/handoff$} ? 1 : 0 }
+	# The strict reader: undef when nothing is stored, and a die when the
+	# read does not finish, as Service::Vault does.
+	sub read_flattened_secret {
+		my ( $self, $path ) = @_;
+		if ( $path =~ m{vault/seal/handoff$} ) {
+			push @{ $self->{checks} }, $path;
+			die "safe exited 1: Error: permission denied\n" if $self->{deny_handoff};
+			return $self->{handoff} ? { share1 => 'CIPHERTEXT' } : undef;
+		}
+		push @{ $self->{reads} }, $path;
+		die "safe exited 1: !! Code: 403. Errors:\n* 1 error occurred:\n\t* permission denied\n" if $self->{deny};
+		die "safe exited 1: dial tcp: connection refused\n" if $self->{fail};
+		return ref( $self->{data} ) eq 'HASH' && %{ $self->{data} } ? $self->{data} : undef;
+	}
 }
 package MockStore  { sub new { my ( $c, %a ) = @_; bless {%a}, $c } sub service { $_[0]->{service} } }
 package MockPreEnv {
@@ -438,7 +452,8 @@ sub predeploy_cluster {
 		my $fmt = shift // '';
 		push @messages, @_ ? sprintf( $fmt, @_ ) : $fmt;
 	};
-	my $service = MockService->new( url => $o{url} // 'https://10.99.0.10:8200', data => $o{data} // {}, handoff => $o{handoff} );
+	my $service = MockService->new( url => $o{url} // 'https://10.99.0.10:8200', data => $o{data} // {}, handoff => $o{handoff},
+		map { ( $_ => $o{$_} ) } grep { exists $o{$_} } qw/deny deny_handoff fail/ );
 	my $env     = MockPreEnv->new(
 		store  => MockStore->new( service => $service ),
 		domain => $o{domain},
@@ -656,6 +671,36 @@ subtest 'pre-deploy deploys a short copy when the override is set' => sub {
 	local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
 	my $r = predeploy_cluster( label => 'short-override', health => { '10.0.20.5' => $OPEN }, data => { key1 => 'ONLYONEKEY' } );
 	is( $r->{rc}, 1, 'goes ahead' );
+};
+
+# --- pre-deploy: a read that fails is not a copy that is missing -----------------
+
+subtest 'pre-deploy says when the read of the outside copy was denied' => sub {
+	my $r = predeploy_cluster( label => 'denied', health => { '10.0.20.5' => $OPEN }, deny => 1 );
+	is( $r->{rc}, 0, 'refuses' );
+	like( $r->{text}, qr{could not read /?secret/lab/openbao/vault/seal/keys}, 'says it could not read the copy' );
+	like( $r->{text}, qr/denied/, 'says the read was denied' );
+	unlike( $r->{text}, qr/holds neither/, 'never says the copy is missing' );
+	unlike( $r->{text}, qr/get --keys/, 'never asks for a copy that may already be there' );
+	unlike( $r->{text}, qr/403|Errors/, 'never echoes what safe said' );
+};
+
+subtest 'pre-deploy says when the read of the outside copy failed' => sub {
+	my $r = predeploy_cluster( label => 'read-failed', health => { '10.0.20.5' => $OPEN }, fail => 1 );
+	is( $r->{rc}, 0, 'refuses' );
+	like( $r->{text}, qr/could not read/, 'says it could not read the copy' );
+	unlike( $r->{text}, qr/holds neither/, 'never says the copy is missing' );
+};
+
+subtest 'pre-deploy says when the read of the handoff record was denied' => sub {
+	my $r = predeploy_cluster( label => 'handoff-denied', health => { '10.0.20.5' => $OPEN }, deny_handoff => 1 );
+	is( $r->{rc}, 0, 'refuses' );
+	like( $r->{text}, qr{could not read /?secret/lab/openbao/vault/seal/handoff}, 'names the handoff record' );
+	unlike( $r->{text}, qr/holds neither/, 'never says the record is missing' );
+};
+
+subtest 'pre-deploy deploys a fresh cluster even when the read fails' => sub {
+	is( predeploy_cluster( label => 'denied-fresh', deny => 1 )->{rc}, 1, 'there are no shares to keep yet' );
 };
 
 done_testing;

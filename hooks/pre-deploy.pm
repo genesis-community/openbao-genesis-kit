@@ -122,8 +122,9 @@ sub perform {
 
 	return $self->_refuse($unknown_why, @unknown_advice) if $state eq 'unknown';
 
-	my $path   = defined($base) ? $base . 'vault/seal/keys' : undef;
-	my $data   = defined($path) ? eval { $service->get($path) } : undef;
+	my $path = defined($base) ? $base . 'vault/seal/keys' : undef;
+	my ($data, $failed) = defined($path) ? $self->_read_secret($service, $path) : ();
+	return $self->_refuse_unread($path, $failed, $state) if $failed && $state ne 'fresh';
 	my $report = Genesis::Hook::Openbao::SealCustody::seal_key_report($data);
 	my $keys   = $report->{keys};
 	info(
@@ -157,7 +158,9 @@ sub perform {
 		return $self->done(1);
 	}
 
-	if (defined($base) && eval { $service->has($base . 'vault/seal/handoff') }) {
+	my ($handoff, $handoff_failed) = defined($base) ? $self->_read_secret($service, $base . 'vault/seal/handoff') : ();
+	return $self->_refuse_unread($base . 'vault/seal/handoff', $handoff_failed, $state) if $handoff_failed && $state ne 'fresh';
+	if ($handoff) {
 		info(
 			'[[  - >>the shares are held by the seal holders named in the handoff record, '.
 			'so the holders unseal this cluster after deployment'
@@ -204,6 +207,35 @@ sub _refuse {
 		'OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes'
 	);
 	return $self->done(0);
+}
+# }}}
+
+# _read_secret - read a secret from the deploying vault {{{
+# Returns the secret, or undef when nothing is stored there, and a second
+# value that says why the read did not finish: 'denied' when the vault
+# refused it, 'failed' for anything else. What the vault said is never
+# repeated, so no part of a secret or token can reach the terminal.
+sub _read_secret {
+	my ($self, $service, $path) = @_;
+	my $data = eval {
+		$service->can('read_flattened_secret') ? $service->read_flattened_secret($path) : $service->get($path)
+	};
+	return (undef, $@ =~ /permission denied|\b403\b|forbidden/i ? 'denied' : 'failed') if $@;
+	return (ref($data) eq 'HASH' && %$data ? $data : undef, undef);
+}
+# }}}
+
+# _refuse_unread - refuse, because a seal path could not be read {{{
+sub _refuse_unread {
+	my ($self, $path, $failed, $state) = @_;
+	return $self->_refuse(
+		sprintf('this cluster %s, and the kit could not read %s in the deploying vault, because %s',
+			$state eq 'initialized' ? 'is initialized' : 'may be initialized',
+			$path, $failed eq 'denied' ? 'the vault denied the read' : 'the read did not finish'),
+		[ 'A copy there may exist, so the kit neither counts it as missing nor asks for it again. '.
+		  'Deploy with a token that can read <secrets_base>vault/seal/ in the deploying vault, '.
+		  'or check that the vault answers, and deploy again.' ],
+	);
 }
 # }}}
 
