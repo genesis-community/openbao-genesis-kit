@@ -500,12 +500,22 @@ subtest 'pre-deploy refuses an initialized cluster with no outside copy' => sub 
 	like( $r->{text}, qr/Refusing to deploy/, 'says it refuses' );
 	like( $r->{text}, qr{secret/lab/openbao/vault/seal/keys}, 'names the missing outside copy' );
 	like( $r->{text}, qr{secret/lab/openbao/vault/seal/handoff}, 'names the missing handoff record' );
-	my $copy = q{for k in $(safe -T lab-openbao get --keys secret/vault/seal/keys); do }
-		. q{safe -T lab-openbao get "secret/vault/seal/keys:$k" | tr -d '\n' | }
-		. q{safe -T mgmt-vault set secret/lab/openbao/vault/seal/keys "$k@-"; done};
+	my $copy = join( "\n",
+		'      src=lab-openbao dst=mgmt-vault',
+		'      base=secret/lab/openbao/',
+		'      for k in $(safe -T "$src" get --keys secret/vault/seal/keys); do',
+		'        safe -T "$src" get "secret/vault/seal/keys:$k" | tr -d \'\\n\' | \\',
+		'          safe -T "$dst" set "${base}vault/seal/keys" "$k@-"',
+		'      done' );
 	ok( index( $r->{text}, $copy ) >= 0, 'names the exact safe command that copies the in-cluster shares out' ) or diag $r->{text};
 	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes/, 'names the override' );
 	ok( !( grep { index( $r->{text}, $_ ) >= 0 } map { share($_) } qw/INCLUSTERONE INCLUSTERTWO INCLUSTERTHREE/ ), 'never prints a share' );
+	# Genesis rewraps prose to the terminal, but it keeps the lines of the
+	# command block as they are, so those lines are what a paste breaks on.
+	my @block = grep { /^ {6}\S/ } split /\n/, $r->{text};
+	ok( @block >= 3, 'prints the command as several lines' );
+	is_deeply( [ grep { length($_) > 78 } @block ], [], 'no line of the command is wider than 78 columns, so a paste survives a terminal' );
+	ok( !( grep { /\bset\b.*\S{40,}/ && !m{secret/} } split /\n/, $r->{text} ), 'echoes no value' );
 };
 
 subtest 'pre-deploy tells a sealed cluster to unseal before the copy' => sub {

@@ -138,6 +138,18 @@ sub _first_packet_body {
 # }}}
 
 # seal_threshold - the threshold holder mode uses {{{
+# safe_path - a vault path in the form safe accepts {{{
+# safe rejects a leading slash and a doubled one, but secrets_base can
+# carry either, so advice that names a path for safe goes through here.
+sub safe_path {
+	my ($path) = @_;
+	$path = '' unless defined $path;
+	$path =~ s{/{2,}}{/}g;
+	$path =~ s{\A/+}{};
+	return $path;
+}
+# }}}
+
 sub seal_threshold {
 	my ($threshold) = @_;
 	return defined($threshold) ? 0 + $threshold : $DEFAULT_THRESHOLD;

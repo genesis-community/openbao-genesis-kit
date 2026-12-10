@@ -305,14 +305,19 @@ sub _refuse_without_outside_copy {
 	return $self->_refuse($why) if _overridden();
 
 	my $dest = defined($base) ? $base : "secret/$env_name/openbao/";
-	$dest =~ s{\A/+}{};
+	$dest = Genesis::Hook::Openbao::SealCustody::safe_path($dest);
 	my $target = (eval { $service->name } // '') || '<deploying-vault-target>';
-	my $copy = sprintf(
-		q{for k in $(safe -T %s get --keys secret/vault/seal/keys); do }.
-		q{safe -T %s get "secret/vault/seal/keys:$k" | tr -d '\n' | }.
-		q{safe -T %s set %svault/seal/keys "$k@-"; done},
-		$env_name, $env_name, $target, $dest
-	);
+	# Printed as lines of at most 78 columns, joined with a continuation, so
+	# the paste survives a terminal. The names and the path are set once on
+	# their own lines, and the loop reads them back, so it is the same copy
+	# as one long command and it names no value.
+	my $copy = join "\n",
+		"      src=$env_name dst=$target",
+		"      base=$dest",
+		'      for k in $(safe -T "$src" get --keys secret/vault/seal/keys); do',
+		q{        safe -T "$src" get "secret/vault/seal/keys:$k" | tr -d '\n' | \\},
+		'          safe -T "$dst" set "${base}vault/seal/keys" "$k@-"',
+		'      done';
 	my $point = [ 'Point it at a node of this cluster with %s, and deploy again for the copy command.',
 		"genesis $env_name do target" ];
 
@@ -320,7 +325,7 @@ sub _refuse_without_outside_copy {
 	my @next;
 	if ($source->{status} eq 'present') {
 		@next = (
-			[ 'Copy the shares that kit 1.2 and earlier kept in the cluster to the deploying vault:%s', "\n\n      $copy\n" ],
+			[ 'Copy the shares that kit 1.2 and earlier kept in the cluster to the deploying vault:%s', "\n\n$copy\n" ],
 			[ 'Then deploy again, and the kit checks the copy against the cluster\'s threshold and its own copy.' ],
 		);
 	} elsif ($source->{status} eq 'absent') {

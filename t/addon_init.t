@@ -48,7 +48,7 @@ package MockBosh {
 package MockEnv {
 	sub new { my ( $c, %a ) = @_; bless { params => {}, %a }, $c }
 	sub name         { 'lab-openbao' }
-	sub secrets_base { 'secret/lab/openbao/' }
+	sub secrets_base { $_[0]{secrets_base} // 'secret/lab/openbao/' }
 	sub bosh         { MockBosh->new }
 	sub lookup {
 		my ( $self, $key, $default ) = @_;
@@ -62,6 +62,7 @@ package MockEnv {
 package MockProvider {
 	sub new { my ( $c, %a ) = @_; bless { store => {}, calls => [], %a }, $c }
 	sub url { $_[0]{url} // 'https://10.0.0.5:8200' }
+	sub name { $_[0]{name} }
 	sub status {
 		my ($self) = @_;
 		die "connection refused\n" if $self->{status_dies};
@@ -163,7 +164,7 @@ sub drive {
 	local *Genesis::Hook::Addon::Openbao::Init::_prompt_share = sub { push @prompts, $_[1]; return shift @answers };
 	local *Genesis::Hook::Addon::Openbao::Init::_unseal_with = sub { push @unsealed_with, $_[1]; return $o{unseal_rc} // 1 };
 
-	my $env  = MockEnv->new( params => $o{params} // {} );
+	my $env  = MockEnv->new( params => $o{params} // {}, ( exists $o{secrets_base} ? ( secrets_base => $o{secrets_base} ) : () ) );
 	my $self = bless { env => $env, ( exists $o{allow_prompts} ? ( allow_prompts => $o{allow_prompts} ) : () ) }, 'Genesis::Hook::Addon::Openbao::Init';
 	local *Genesis::Hook::Addon::Openbao::Init::vault = sub {
 		die "no deploying vault is configured\n" if $o{vault_dies};
@@ -332,14 +333,28 @@ subtest 'init refuses when it cannot tell whether the deploying vault is this cl
 };
 
 subtest 'init refuses when the deploying vault already holds shares at the path' => sub {
-	my $p = MockProvider->new;
+	my $p = MockProvider->new( name => 'mgmt-vault' );
 	$p->{store}{'secret/lab/openbao/vault/seal/keys'} = { key1 => 'OLDSHARE' };
 	my $r = drive( provider => $p );
 	is( scalar( init_calls($r) ), 0, 'never calls init' );
 	is( $r->{result}, 0, 'fails' );
 	is_deeply( $p->{store}{'secret/lab/openbao/vault/seal/keys'}, { key1 => 'OLDSHARE' }, 'leaves the old copy alone' );
-	ok( ( grep { index( $_, 'safe move -d secret/lab/openbao/vault/seal/keys secret/lab/openbao/vault/seal/keys-retired' ) >= 0 } @{ $r->{messages} } ),
-		'names the command that moves the old copy aside' );
+	ok( ( grep { index( $_, 'safe -T mgmt-vault move -d secret/lab/openbao/vault/seal/keys secret/lab/openbao/vault/seal/keys-retired' ) >= 0 } @{ $r->{messages} } ),
+		'names the command that moves the old copy aside, through the deploying vault target' );
+};
+
+subtest 'the move advice is a path safe accepts, whatever shape secrets_base has' => sub {
+	for my $base ( '/secret/lab/openbao/', 'secret//lab/openbao/', '//secret/lab//openbao/' ) {
+		my $p = MockProvider->new( name => 'mgmt-vault' );
+		$p->{store}{ $base . 'vault/seal/keys' } = { key1 => 'OLDSHARE' };
+		my $r = drive( provider => $p, secrets_base => $base );
+		is( scalar( init_calls($r) ), 0, "never calls init for '$base'" );
+		my ($line) = grep { /safe -T mgmt-vault move/ } @{ $r->{messages} };
+		ok( defined $line, "gives the move command for '$base'" ) or next;
+		my ( $src, $dst ) = $line =~ /move -d (\S+) ([^\s}]+)/ ? ( $1, $2 ) : ( '', '' );
+		is( $src, 'secret/lab/openbao/vault/seal/keys', "source has no leading or double slash for '$base'" );
+		is( $dst, 'secret/lab/openbao/vault/seal/keys-retired', "destination has no leading or double slash for '$base'" );
+	}
 };
 
 # --- the existence check, through the real Service::Vault ----------------------

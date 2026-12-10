@@ -189,10 +189,12 @@ sub _deploying_vault_ready {
 		. ". It may already hold the shares of a cluster that still exists, so init will not write there. Run init "
 		. "with a token that can read #C{$dest}, or check that the vault answers."
 	) unless defined $exists;
+	my $moved  = Genesis::Hook::Openbao::SealCustody::safe_path($dest);
+	my $target = ( eval { $provider->name } // '' ) || '<deploying-vault-target>';
 	return $self->_refuse(
 		"the deploying vault at #M{$url} already holds #C{$dest}. Those may be the only shares of a cluster that "
 		. "still exists, so init will not replace them. If that cluster is gone for good, move the old copy aside first "
-		. "with #G{safe move -d $dest $dest-retired}, keeping every version."
+		. "with #G{safe -T $target move -d $moved $moved-retired}, keeping every version."
 	) if $exists;
 
 	my $probe = $self->env->secrets_base() . 'vault/seal/init-preflight';
