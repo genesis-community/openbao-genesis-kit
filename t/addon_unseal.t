@@ -60,6 +60,14 @@ sub has {
 	return 1 if $self->{mounted} && $path eq '/secret/lab/openbao/vault/seal/secret-mount';
 	return 0;
 }
+# The strict reader, for the secret-mount record: mounted holds the record,
+# or 1 for one written by this kit for the cluster with id cluster-a.
+sub read_flattened_secret {
+	my ($self, $path) = @_;
+	push @{ $self->{checks} }, $path;
+	return undef unless $path eq '/secret/lab/openbao/vault/seal/secret-mount' && $self->{mounted};
+	return ref( $self->{mounted} ) ? $self->{mounted} : { mounted_by => 'openbao unseal', cluster_id => 'cluster-a' };
+}
 sub set_path {
 	my ($self, $path, $data) = @_;
 	push @{ $self->{writes} }, [ $path, $data ];
@@ -666,6 +674,16 @@ subtest 'unseal creates the secret mount a holder-mode init left for it' => sub 
 	ok( ( grep { $_->{cmd} eq 'safe -T lab-openbao set secret/handshake knock=knock' } @{ $r->{calls} } ), 'writes the handshake safe init would have written' );
 	is_deeply( [ map { $_->[0] } @{ $r->{vault}{writes} // [] } ], ['/secret/lab/openbao/vault/seal/secret-mount'],
 		'records that the mount is done at its own path, and never rewrites the handoff record' );
+	is( $r->{vault}{writes}[0][1]{cluster_id}, 'cluster-a', 'ties the record to this cluster' );
+};
+
+subtest 'unseal makes the mount again for a cluster recreated since the record' => sub {
+	for my $record ( { mounted_by => 'openbao unseal', cluster_id => 'cluster-old' }, { mounted_by => 'openbao unseal' } ) {
+		my $label = defined( $record->{cluster_id} ) ? 'another cluster_id' : 'no cluster_id';
+		my $r = drive_mount( handoff => 1, mounted => $record );
+		ok( ( grep { $_->{cmd} =~ /vault secrets enable -path=secret kv-v2/ } @{ $r->{calls} } ), "creates the mount past a record with $label" );
+		is( $r->{vault}{writes}[0][1]{cluster_id}, 'cluster-a', 'records it again for this cluster' );
+	}
 };
 
 subtest 'unseal leaves an existing secret mount alone and records it' => sub {

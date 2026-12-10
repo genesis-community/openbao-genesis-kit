@@ -276,10 +276,12 @@ sub _seal_status {
 # the handshake that `safe init` makes do not exist until the first unseal.
 # The deploying vault's handoff record marks such a cluster, and a record of
 # its own at vault/seal/secret-mount marks the job done, so the handoff
-# record is never rewritten. The mount is made through the safe target named
-# after the environment, so this first checks that the target reaches this
-# cluster, by comparing its sys/health cluster_id with a node's. Takes the
-# node addresses. Returns 1 when the mount exists.
+# record is never rewritten. That record names the cluster_id it was made
+# for, so a cluster recreated since then, which has a new cluster_id and no
+# mount, gets its mount again. The mount is made through the safe target
+# named after the environment, so this first checks that the target reaches
+# this cluster, by comparing its sys/health cluster_id with a node's. Takes
+# the node addresses. Returns 1 when the mount exists.
 sub _ensure_secret_mount {
 	my ($self, $ips) = @_;
 	my $name  = $self->env->name;
@@ -287,13 +289,20 @@ sub _ensure_secret_mount {
 	my $base  = eval { $self->env->secrets_base() } or return 0;
 
 	return 0 unless eval { $vault->has($base . 'vault/seal/handoff') };
-	return 1 if eval { $vault->has($base . 'vault/seal/secret-mount') };
+
+	my ($node_id) = grep { defined } map { _cluster_id($self->_node_health($_)) } @{ $ips // [] };
+	my $record = eval {
+		$vault->can('read_flattened_secret')
+			? $vault->read_flattened_secret($base . 'vault/seal/secret-mount')
+			: $vault->get($base . 'vault/seal/secret-mount')
+	};
+	return 1 if defined($node_id) && ref($record) eq 'HASH'
+		&& defined($record->{cluster_id}) && $record->{cluster_id} eq $node_id;
 
 	my $make = "safe -T $name vault secrets enable -path=secret kv-v2";
 	my ($target) = Service::Vault->can('find_by_target') ? eval { Service::Vault->find_by_target($name) } : ();
 	my $target_base = Genesis::Hook::Openbao::SealCustody::url_base(scalar(eval { $target->url }));
 	my $target_id   = defined($target_base) ? _cluster_id($self->_health_at($target_base)) : undef;
-	my ($node_id)   = grep { defined } map { _cluster_id($self->_node_health($_)) } @{ $ips // [] };
 	unless (defined($target_id) && defined($node_id) && $target_id eq $node_id) {
 		info("#Y{!} The safe target #C{%s} does not reach this cluster, or could not be checked, so its #C{secret} mount was left alone.", $name);
 		info("  Point it at a node with #G{genesis %s do target}, then run #G{genesis %s do unseal} again, or create the mount with #G{%s}.", $name, $name, $make);
@@ -324,6 +333,7 @@ sub _ensure_secret_mount {
 		$vault->set_path($base . 'vault/seal/secret-mount', {
 			mounted_at => POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime),
 			mounted_by => 'openbao unseal',
+			cluster_id => $node_id,
 		});
 		1;
 	} or info("#Y{!} Could not record the mount as done, so the next unseal checks it again.");
