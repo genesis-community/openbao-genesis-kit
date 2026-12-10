@@ -9,6 +9,7 @@ BEGIN {push @INC, $ENV{GENESIS_LIB} ? $ENV{GENESIS_LIB} : $ENV{HOME}.'/.genesis/
 use parent qw(Genesis::Hook);
 
 use Genesis qw/info run mkfile_or_fail/;
+use JSON::PP;
 use File::Basename qw(dirname);
 # Note: Service::Vault is a Genesis framework module for safe CLI interactions.
 # It works with OpenBAO unchanged since the APIs are compatible.
@@ -59,7 +60,9 @@ sub perform {
 # The init addon writes the keys under this env's secrets_base in the
 # deploying vault. Returns (\@keys, $path), or an empty list when there is no
 # copy, or when the deploying vault is this OpenBAO, which would make the
-# copy an in-cluster one.
+# copy an in-cluster one. When the kit cannot tell whether the deploying
+# vault is this OpenBAO, it reads nothing, because the safe side for a
+# reader is never to touch what may be an in-cluster copy.
 sub _keys_from_deploying_vault {
 	my ($self) = @_;
 	my $env = $self->env;
@@ -69,10 +72,15 @@ sub _keys_from_deploying_vault {
 	my $service = eval { $env->secrets_store->service };
 	return () unless $service;
 
-	my @static_ips = Genesis::Hook::Openbao::SealCustody::static_ips(
-		scalar(eval { $env->manifest_lookup('instance_groups', []) })
-	);
-	if (Genesis::Hook::Openbao::SealCustody::deploying_vault_is_cluster($env, scalar(eval { $service->url }), @static_ips)) {
+	my $is_cluster = $self->_deploying_vault_is_cluster($service);
+	unless (defined $is_cluster) {
+		info(
+			'[[  - #Yr{#@{!} warning} >>the kit cannot tell whether the deploying vault is this OpenBAO, '.
+			'so it reads no unseal keys from it'
+		);
+		return ();
+	}
+	if ($is_cluster) {
 		info(
 			'[[  - #Yr{#@{!} warning} >>the deploying vault is this OpenBAO, and the kit never '.
 			'reads unseal keys from the cluster they unseal'
@@ -84,6 +92,42 @@ sub _keys_from_deploying_vault {
 	my $keys = Genesis::Hook::Openbao::SealCustody::seal_key_values($data);
 	return () unless @$keys;
 	return ($keys, $path);
+}
+# }}}
+
+# _deploying_vault_is_cluster - 1, 0, or undef, as SealCustody decides {{{
+sub _deploying_vault_is_cluster {
+	my ($self, $service) = @_;
+	return Genesis::Hook::Openbao::SealCustody::deploying_vault_is_cluster(
+		$self->env, scalar(eval { $service->url }),
+		nodes       => [ $self->_node_ips ],
+		vault_nodes => [ $service->can('nodes') ? eval { $service->nodes } : () ],
+		health      => sub { $self->_health(@_) },
+	);
+}
+# }}}
+
+# _node_ips - the static IPs of this cluster's nodes, from the manifest {{{
+sub _node_ips {
+	my ($self) = @_;
+	return Genesis::Hook::Openbao::SealCustody::static_ips(
+		scalar(eval { $self->env->manifest_lookup('instance_groups', []) })
+	);
+}
+# }}}
+
+# _health - the unauthenticated sys/health answer at a base URL, or undef {{{
+# Answers are kept for the run, so each address is asked once.
+sub _health {
+	my ($self, $base) = @_;
+	return undef unless defined $base;
+	return $self->{health}{$base} if exists $self->{health}{$base};
+	my @curl = ('curl', '-sk');
+	push @curl, split(' ', $ENV{CURLOPTS}) if $ENV{CURLOPTS};
+	push @curl, ('-m', $ENV{TIMEOUT} // 3, "$base/v1/sys/health");
+	my ($out, $rc) = run({ stderr => 0 }, @curl);
+	my $health = ($rc // 1) == 0 && $out ? eval { JSON::PP::decode_json($out) } : undef;
+	return $self->{health}{$base} = ref($health) eq 'HASH' ? $health : undef;
 }
 # }}}
 

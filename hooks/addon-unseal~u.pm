@@ -340,9 +340,22 @@ sub _load_backup_seal_keys {
 
 	my $vault = eval { $self->vault };
 	my @ips = map { $_->{ip} } grep { ref($_) eq 'HASH' } @{ ref($nodes) eq 'ARRAY' ? $nodes : [] };
-	if ($vault && Genesis::Hook::Openbao::SealCustody::deploying_vault_is_cluster($self->env, scalar(eval { $vault->url }), @ips)) {
-		info("The deploying vault is this OpenBAO, and the kit never reads seal keys from the cluster they unseal");
-		return [];
+	if ($vault) {
+		# When the kit cannot tell, it reads nothing, because the safe side for
+		# a reader is never to touch what may be an in-cluster copy.
+		my $is_cluster = Genesis::Hook::Openbao::SealCustody::deploying_vault_is_cluster(
+			$self->env, scalar(eval { $vault->url }),
+			nodes  => \@ips,
+			health => sub { $self->_health_at(@_) },
+		);
+		unless (defined $is_cluster) {
+			info("The kit cannot tell whether the deploying vault is this OpenBAO, so it reads no seal keys from it");
+			return [];
+		}
+		if ($is_cluster) {
+			info("The deploying vault is this OpenBAO, and the kit never reads seal keys from the cluster they unseal");
+			return [];
+		}
 	}
 
 	my $path = eval { $self->env->secrets_base() . 'vault/seal/keys' };
@@ -399,15 +412,23 @@ sub _pause { sleep($_[1]) }
 # _node_health - fetch a single node's sys/health document {{{
 sub _node_health {
 	my ($self, $ip) = @_;
+	return $self->_health_at("https://$ip");
+}
+
+# _health_at - fetch the sys/health document at a base URL {{{
+sub _health_at {
+	my ($self, $base) = @_;
+	return undef unless defined $base;
 	my $curl_opts = $ENV{CURLOPTS} // '';
 	my $timeout   = $ENV{TIMEOUT}  // 5;
 	my ($out, $rc) = run({ stderr => 0 },
-		"curl -sk $curl_opts -m$timeout https://$ip/v1/sys/health"
+		"curl -sk $curl_opts -m$timeout $base/v1/sys/health"
 	);
 	return undef unless $rc == 0 && $out;
 	my $health = eval { JSON::PP::decode_json($out) };
 	return ref($health) eq 'HASH' ? $health : undef;
 }
+# }}}
 # }}}
 
 # _unseal_single_target - legacy whole-cluster unseal, used when BOSH-based {{{
@@ -432,7 +453,11 @@ sub _unseal_single_target {
 		return $self->done(1);
 	}
 
-	my $keys = $self->_resolve_seal_keys;
+	# Without BOSH, the env-name target is the only address this path knows
+	# for the cluster, and it is the one this path unseals.
+	my @target_hosts = grep { defined } map { Genesis::Hook::Openbao::SealCustody::url_host(eval { $_->url }) }
+		(Service::Vault->can('find_by_target') ? eval { Service::Vault->find_by_target($env->name) } : ());
+	my $keys = $self->_resolve_seal_keys([ map { { ip => $_ } } @target_hosts ]);
 
 	if (@$keys) {
 		info("");

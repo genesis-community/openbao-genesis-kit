@@ -26,6 +26,16 @@ require "$FindBin::Bin/../hooks/addon-init~i.pm";
 
 my $tmp = tempdir( CLEANUP => 1 );
 
+# No test reaches a real node or real DNS. Pre-deploy's own curl calls find
+# nothing unless a test answers them, and the only names that resolve are
+# the ones in %DNS.
+our %DNS = ( 'vault.mgmt.example' => ['10.0.20.6'] );
+{
+	no warnings 'redefine', 'once';
+	*Genesis::Hook::Openbao::SealCustody::_lookup_name = sub { @{ $DNS{ lc $_[0] } // [] } };
+	*Genesis::Hook::PreDeploy::Openbao::run = sub { return ( '', 7, '' ) };
+}
+
 sub write_file {
 	my ( $path, $content ) = @_;
 	open( my $fh, '>', $path ) or die "cannot write $path: $!";
@@ -349,8 +359,9 @@ sub predeploy_against {
 
 for my $case (
 	[ 'static-ip',   url => 'https://10.0.20.6:443' ],
-	[ 'target-url',  url => 'https://openbao.lab.example', targets => ['https://openbao.lab.example'] ],
-	[ 'domain',      url => 'https://OpenBao.Lab.Example/', domain => 'openbao.lab.example' ],
+	[ 'dns-name',    url => 'https://vault.mgmt.example:443' ],
+	[ 'domain',      url => 'https://10.0.20.200/', domain => '10.0.20.200' ],
+	[ 'unresolved',  url => 'https://OpenBao.Lab.Example/', domain => 'openbao.lab.example' ],
 ) {
 	my ( $label, %o ) = @$case;
 	subtest "pre-deploy reads nothing when the deploying vault is this OpenBAO ($label)" => sub {
@@ -364,6 +375,23 @@ for my $case (
 subtest 'pre-deploy still reads a deploying vault at another address' => sub {
 	my $r = predeploy_against( label => 'other', url => 'https://10.0.20.50', targets => ['https://10.0.20.5'], domain => 'openbao.lab.example' );
 	is( read_file( $r->{file} ), "INCLUSTERONE\nINCLUSTERTWO", 'writes the backup keys' );
+};
+
+subtest 'pre-deploy reads the deploying vault even when the env-name target points at it' => sub {
+	my $r = predeploy_against( label => 'env-target', url => 'https://10.0.20.50', targets => ['https://10.0.20.50'] );
+	is( read_file( $r->{file} ), "INCLUSTERONE\nINCLUSTERTWO", 'a stale env-name target does not hide the backup' );
+};
+
+subtest 'pre-deploy reads nothing from a load balancer in front of this cluster' => sub {
+	no warnings 'redefine';
+	local *Genesis::Hook::PreDeploy::Openbao::run = sub {
+		my $opts = ref( $_[0] ) eq 'HASH' ? shift : {};
+		return ( '{"cluster_id":"cluster-a","initialized":true,"sealed":false}', 0, '' )
+			if $_[-1] =~ m{^https://(10\.0\.20\.50|10\.0\.20\.7)/v1/sys/health$};
+		return ( '', 7, '' );
+	};
+	my $r = predeploy_against( label => 'lb', url => 'https://10.0.20.50' );
+	ok( !$r->{reads}, 'never reads a vault with this cluster\'s cluster_id' );
 };
 
 done_testing;

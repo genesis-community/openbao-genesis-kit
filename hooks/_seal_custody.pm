@@ -13,6 +13,7 @@ use v5.20;
 use warnings;
 use Digest::SHA qw(sha256_hex);
 use MIME::Base64 qw(decode_base64);
+use Socket ();
 
 our $DEFAULT_THRESHOLD = 3;
 our $MIN_HOLDERS       = 3;
@@ -144,52 +145,149 @@ sub seal_threshold {
 # }}}
 
 # url_host - the lowercased host of a URL, or undef {{{
+# Any user:password@ part is skipped, and an IPv6 host keeps its brackets.
 sub url_host {
 	my ($url) = @_;
-	return undef unless defined($url) && $url =~ m{\A\s*[a-z][a-z0-9+.-]*://(\[[^\]]+\]|[^:/\s]+)}i;
+	return undef unless defined($url) && $url =~ m{\A\s*[a-z][a-z0-9+.-]*://(?:[^@/\s]*@)?(\[[^\]]+\]|[^:/\s]+)}i;
 	return lc $1;
 }
 # }}}
 
-# url_names_one_of - true when a URL's host is one of the given hosts {{{
-# Used to tell whether the deploying vault is the OpenBAO this kit deploys,
-# in which case reading shares from it would read an in-cluster copy.
-sub url_names_one_of {
-	my ($url, @hosts) = @_;
-	my $host = url_host($url);
-	return 0 unless defined $host;
-	my $bare = sub { lc($_[0]) =~ s{\A\[|\]\z}{}gr };
-	return (grep { defined($_) && $bare->($_) eq $bare->($host) } @hosts) ? 1 : 0;
+# url_base - scheme, host, and port of a URL, with no userinfo or path {{{
+sub url_base {
+	my ($url) = @_;
+	return undef unless defined($url)
+		&& $url =~ m{\A\s*([a-z][a-z0-9+.-]*)://(?:[^@/\s]*@)?(\[[^\]]+\]|[^:/\s]+)(:[0-9]+)?}i;
+	return lc($1) . '://' . lc($2) . ($3 // '');
 }
 # }}}
 
-# deploying_vault_is_cluster - true when the deploying vault is this OpenBAO {{{
-# Takes the env, the deploying vault's URL, and any addresses the caller
-# already knows for this cluster's nodes.  The env's safe target and
-# params.openbao_domain are added here.  A share read from a deploying vault
-# that is this cluster would be an in-cluster copy, which the kit never
-# reads.  Every lookup is guarded, so a missing piece only narrows the check.
-sub deploying_vault_is_cluster {
-	my ($env, $vault_url, @addresses) = @_;
-	return 0 unless defined url_host($vault_url);
+# node_url - the API URL of a node at an address {{{
+sub node_url {
+	my ($ip) = @_;
+	$ip =~ s/\A\[|\]\z//g;
+	return 'https://' . ($ip =~ /:/ ? "[$ip]" : $ip);
+}
+# }}}
 
-	my @hosts = grep { defined && !ref && length } @addresses;
-	if (Service::Vault->can('find_by_target')) {
-		push @hosts, map { url_host(eval { $_->url }) } eval { Service::Vault->find_by_target($env->name) };
+# canonical_ip - an IPv4 or IPv6 address in canonical form, or undef {{{
+sub canonical_ip {
+	my ($ip) = @_;
+	return undef unless defined($ip) && !ref($ip);
+	$ip =~ s/\A\s+|\s+\z//g;
+	$ip =~ s/\A\[|\]\z//g;
+	for my $family (Socket::AF_INET(), Socket::AF_INET6()) {
+		my $packed = Socket::inet_pton($family, $ip);
+		return Socket::inet_ntop($family, $packed) if defined($packed);
 	}
-	push @hosts, scalar(eval { $env->lookup('params.openbao_domain', undef) });
-	return url_names_one_of($vault_url, grep { defined && !ref && length } @hosts);
+	return undef;
+}
+# }}}
+
+# resolve_host - the canonical IP addresses a host stands for {{{
+# An address comes back canonical, and a name is resolved to every address
+# it has, as Genesis core does for the secrets vault.  Returns the empty list
+# when nothing resolves.
+sub resolve_host {
+	my ($host) = @_;
+	return () unless defined($host) && !ref($host) && length($host);
+	my $ip = canonical_ip($host);
+	return ($ip) if defined($ip);
+	my %seen;
+	return grep { defined($_) && !$seen{$_}++ } map { canonical_ip($_) } _lookup_name($host);
+}
+
+sub _lookup_name {
+	my ($name) = @_;
+	my ($err, @found) = Socket::getaddrinfo($name, undef, { socktype => Socket::SOCK_STREAM() });
+	return () if $err;
+	return map {
+		my ($name_err, $address) = Socket::getnameinfo($_->{addr}, Socket::NI_NUMERICHOST());
+		$name_err ? () : ($address);
+	} @found;
+}
+# }}}
+
+# deploying_vault_is_cluster - whether the deploying vault is this OpenBAO {{{
+# Takes the env, the deploying vault's URL, and these options:
+#   nodes        addresses of this cluster's nodes (BOSH IPs, static IPs)
+#   vault_nodes  further URLs the deploying vault answers on (Strongbox)
+#   health       sub taking a base URL and returning its sys/health answer
+#
+# Both sides are resolved to canonical addresses, the way Genesis core
+# decides that a deployment runs its own secrets vault.  The cluster's side
+# is its node addresses and params.openbao_domain, which defaults to
+# openbao.bosh as meta.domain does.  When the addresses do not meet and a
+# health sub is given, the deploying vault's cluster_id is compared with each
+# node's, which catches a load balancer or VIP in front of this cluster.
+# The env-name safe target is not used, because it can point anywhere.
+#
+# Returns 1 when the deploying vault is this cluster, 0 when it is somewhere
+# else, and undef when it cannot tell: the deploying vault's host does not
+# resolve, or nothing is known of this cluster's addresses.  Each caller
+# takes its own safe side on undef.
+our $DEFAULT_DOMAIN = 'openbao.bosh';
+
+sub deploying_vault_is_cluster {
+	my ($env, $vault_url, %o) = @_;
+
+	my %vault_addr = map { ($_ => 1) }
+		map { resolve_host(url_host($_)) }
+		grep { defined && !ref } ($vault_url, @{ $o{vault_nodes} // [] });
+	return undef unless %vault_addr;
+
+	my $domain = eval { $env->lookup('params.openbao_domain', undef) };
+	$domain = $DEFAULT_DOMAIN unless defined($domain) && !ref($domain) && length($domain);
+	my @nodes = grep { defined && !ref && length } @{ $o{nodes} // [] };
+	my %cluster_addr = map { ($_ => 1) } map { resolve_host($_) } (@nodes, $domain);
+	return 1 if grep { $cluster_addr{$_} } keys %vault_addr;
+
+	if (ref($o{health}) eq 'CODE' && @nodes) {
+		my $vault_id = _cluster_id($o{health}->(url_base($vault_url)));
+		if (defined $vault_id) {
+			for my $node (@nodes) {
+				my $id = _cluster_id($o{health}->(node_url($node)));
+				return 1 if defined($id) && $id eq $vault_id;
+			}
+		}
+	}
+
+	return %cluster_addr ? 0 : undef;
+}
+
+sub _cluster_id {
+	my ($health) = @_;
+	return undef unless ref($health) eq 'HASH';
+	my $id = $health->{cluster_id};
+	return defined($id) && !ref($id) && length($id) ? $id : undef;
 }
 # }}}
 
 # static_ips - the static IPs a manifest's instance groups claim {{{
+# BOSH accepts a single address or an IPv4 range such as
+# "10.0.0.5 - 10.0.0.7", and each address of a range comes back on its own.
 sub static_ips {
 	my ($instance_groups) = @_;
 	return () unless ref($instance_groups) eq 'ARRAY';
-	return map { @{ ref($_->{static_ips}) eq 'ARRAY' ? $_->{static_ips} : [] } }
+	return map { _expand_static_ip($_) }
+		map { @{ ref($_->{static_ips}) eq 'ARRAY' ? $_->{static_ips} : [] } }
 		grep { ref($_) eq 'HASH' }
 		map { @{ ref($_->{networks}) eq 'ARRAY' ? $_->{networks} : [] } }
 		grep { ref($_) eq 'HASH' } @$instance_groups;
+}
+
+sub _expand_static_ip {
+	my ($entry) = @_;
+	return () unless defined($entry) && !ref($entry);
+	if ($entry =~ /\A\s*([0-9.]+)\s*-\s*([0-9.]+)\s*\z/) {
+		my ($from, $to) = map { Socket::inet_pton(Socket::AF_INET(), $_) } ($1, $2);
+		return () unless defined($from) && defined($to);
+		my ($lo, $hi) = (unpack('N', $from), unpack('N', $to));
+		return () if $hi < $lo || $hi - $lo > 4095;
+		return map { Socket::inet_ntop(Socket::AF_INET(), pack('N', $_)) } $lo .. $hi;
+	}
+	my $ip = canonical_ip($entry);
+	return defined($ip) ? ($ip) : ();
 }
 # }}}
 

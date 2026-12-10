@@ -1,0 +1,109 @@
+#!/usr/bin/env perl
+# Coverage for deploying_vault_is_cluster in hooks/_seal_custody.pm.
+#
+# The kit never reads a share from, or writes one to, the OpenBAO the share
+# unseals, so it has to know whether the deploying vault is this cluster.
+# It decides that the way Genesis core does, by resolving both sides to
+# canonical IP addresses, and it adds the default openbao.bosh domain and
+# the cluster_id that sys/health reports.  It answers 1 (this cluster),
+# 0 (somewhere else), or undef when it cannot tell, and each caller then
+# takes its own safe side.
+#
+# Name resolution is stubbed with a fixed table, so no test asks real DNS.
+#
+# Requires the real genesis Perl library on GENESIS_LIB or ~/.genesis/lib,
+# same as the hooks themselves expect.
+
+use v5.20;
+use warnings;
+use FindBin;
+use Test::More;
+
+require "$FindBin::Bin/../hooks/_seal_custody.pm";
+
+my %DNS = (
+	'vault.mgmt.example' => ['10.0.20.6'],
+	'openbao.bosh'       => ['10.0.20.200'],
+	'vault.lb.example'   => ['10.9.9.9'],
+	'other.example'      => ['10.99.0.10'],
+);
+
+{
+	no warnings 'redefine';
+	*Genesis::Hook::Openbao::SealCustody::_lookup_name = sub { @{ $DNS{ lc $_[0] } // [] } };
+	*Service::Vault::find_by_target = sub { return () };
+}
+
+package MockEnv {
+	sub new { my ( $c, %p ) = @_; bless { params => {%p} }, $c }
+	sub name { 'lab-openbao' }
+	sub lookup {
+		my ( $self, $key, $default ) = @_;
+		my ($name) = $key =~ /^params\.(.+)$/;
+		return exists $self->{params}{$name} ? $self->{params}{$name} : $default;
+	}
+}
+package MockTarget { sub new { bless { url => $_[1] }, $_[0] } sub url { $_[0]{url} } }
+
+package main;
+
+my @NODES = ( '10.0.20.5', '10.0.20.6', '10.0.20.7' );
+sub is_cluster { Genesis::Hook::Openbao::SealCustody::deploying_vault_is_cluster(@_) }
+
+subtest 'a node IP, with a port and in any spelling, is this cluster' => sub {
+	is( is_cluster( MockEnv->new, 'https://10.0.20.5:8200', nodes => \@NODES ), 1, 'a node IP' );
+	is( is_cluster( MockEnv->new, 'https://user:secret@10.0.20.7', nodes => \@NODES ), 1, 'with userinfo in the URL' );
+};
+
+subtest 'IPv6 addresses compare in canonical form, brackets or not' => sub {
+	is( is_cluster( MockEnv->new, 'https://[2001:DB8::5]:8200', nodes => ['2001:db8:0:0::5'] ), 1, 'bracketed URL host against a bare node address' );
+	is( is_cluster( MockEnv->new, 'https://[2001:db8::9]', nodes => ['2001:db8::5'] ), 0, 'a different IPv6 address is elsewhere' );
+};
+
+subtest 'a name that resolves to a node is this cluster' => sub {
+	is( is_cluster( MockEnv->new, 'https://vault.mgmt.example:443', nodes => \@NODES ), 1, 'resolves the deploying vault name' );
+};
+
+subtest 'the default openbao.bosh domain counts when openbao_domain is unset' => sub {
+	is( is_cluster( MockEnv->new, 'https://openbao.bosh', nodes => \@NODES ), 1, 'the default domain' );
+	is( is_cluster( MockEnv->new( openbao_domain => 'vault.lb.example' ), 'https://openbao.bosh', nodes => \@NODES ), 0,
+		'a set openbao_domain replaces the default' );
+	is( is_cluster( MockEnv->new( openbao_domain => 'vault.lb.example' ), 'https://10.9.9.9', nodes => \@NODES ), 1,
+		'the set domain resolves to the deploying vault' );
+};
+
+subtest 'static IP ranges are expanded' => sub {
+	is_deeply(
+		[ Genesis::Hook::Openbao::SealCustody::static_ips( [ { networks => [ { static_ips => ['10.0.20.5 - 10.0.20.7'] } ] } ] ) ],
+		[@NODES], 'a range becomes each address'
+	);
+};
+
+subtest 'a matching cluster_id is this cluster, even behind a load balancer' => sub {
+	my %ids = ( 'https://vault.lb.example' => 'cluster-a', 'https://10.0.20.6' => 'cluster-a' );
+	my $health = sub { exists $ids{ $_[0] } ? { cluster_id => $ids{ $_[0] } } : undef };
+	is( is_cluster( MockEnv->new, 'https://vault.lb.example', nodes => \@NODES, health => $health ), 1, 'same cluster_id' );
+
+	$ids{'https://10.0.20.6'} = 'cluster-b';
+	is( is_cluster( MockEnv->new, 'https://vault.lb.example', nodes => \@NODES, health => $health ), 0, 'a different cluster_id is elsewhere' );
+};
+
+subtest 'a deploying vault at another address is elsewhere' => sub {
+	is( is_cluster( MockEnv->new, 'https://10.99.0.10:8200', nodes => \@NODES ), 0, 'another IP' );
+	is( is_cluster( MockEnv->new, 'https://other.example', nodes => \@NODES ), 0, 'a name for another IP' );
+};
+
+subtest 'the env-name safe target does not make the deploying vault this cluster' => sub {
+	no warnings 'redefine';
+	local *Service::Vault::find_by_target = sub { return ( MockTarget->new('https://10.99.0.10:8200') ) };
+	is( is_cluster( MockEnv->new, 'https://10.99.0.10:8200', nodes => \@NODES ), 0, 'a target pointed at the deploying vault is ignored' );
+};
+
+subtest 'it cannot tell when either side has no address' => sub {
+	is( is_cluster( MockEnv->new, 'https://nowhere.invalid', nodes => \@NODES ), undef, 'the deploying vault name does not resolve' );
+	is( is_cluster( MockEnv->new, undef, nodes => \@NODES ), undef, 'there is no deploying vault URL' );
+	is( is_cluster( MockEnv->new( openbao_domain => 'nowhere.invalid' ), 'https://10.99.0.10', nodes => [] ), undef,
+		'no node address and no resolvable domain' );
+};
+
+done_testing;

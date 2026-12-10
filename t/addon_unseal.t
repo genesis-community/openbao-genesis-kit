@@ -45,7 +45,7 @@ sub bosh { $_[0]->{bosh} }
 sub secrets_base { '/secret/lab/openbao/' }
 
 package MockVault;
-sub new { my ($c, %a) = @_; bless {%a}, $c }
+sub new { my ($c, %a) = @_; bless { url => 'https://10.99.0.10:8200', %a }, $c }
 sub url { $_[0]->{url} }
 sub get {
 	my ($self, $path) = @_;
@@ -81,7 +81,11 @@ sub build_self {
 	*Genesis::Hook::Addon::Openbao::Unseal::vault = sub { $_[0]->{vault_obj} };
 	# Keep the tests off the real ~/.saferc.
 	*Service::Vault::find_by_target = sub { return () };
+	# Keep the tests off real DNS: no name resolves.
+	*Genesis::Hook::Openbao::SealCustody::_lookup_name = sub { return () };
 }
+
+my $NODES = [ { index => 0, ip => '10.0.20.5' } ];
 
 # Installs a `run()` stub that records every call (opts + args separately, so
 # tests can assert on argv without being fooled by stdin content), and
@@ -515,7 +519,7 @@ subtest '_resolve_seal_keys falls back to the deploying vault backup' => sub {
 	} );
 
 	is_deeply(
-		$self->_resolve_seal_keys,
+		$self->_resolve_seal_keys($NODES),
 		[ 'BACKUPKEYONE', 'BACKUPKEYTWO', 'BACKUPKEYTEN' ],
 		'returns the backup keys in key-number order and skips non-key fields'
 	);
@@ -662,7 +666,7 @@ subtest '_resolve_seal_keys never asks the cluster for its own copy' => sub {
 	my $self  = build_self( vault => $vault );
 	my $calls = install_run( sub { return ( 'INCLUSTERKEY', 0 ) } );
 
-	is_deeply( $self->_resolve_seal_keys, ['BACKUPKEYONE'], 'returns the backup keys' );
+	is_deeply( $self->_resolve_seal_keys($NODES), ['BACKUPKEYONE'], 'returns the backup keys' );
 	ok( !( grep { $_->{cmd} =~ m{secret/vault/seal} || $_->{cmd} =~ /^safe / } @$calls ), 'makes no safe call and names no in-cluster seal path' );
 	ok( !Genesis::Hook::Addon::Openbao::Unseal->can('_load_stored_seal_keys'), 'the in-cluster reader is gone' );
 };
@@ -674,6 +678,55 @@ subtest '_resolve_seal_keys skips a deploying vault that is this cluster' => sub
 
 	is_deeply( $self->_resolve_seal_keys( [ { index => 0, ip => '10.0.20.5' } ] ), [], 'returns nothing' );
 	ok( !$vault->{reads}, 'never reads it' );
+};
+
+subtest '_resolve_seal_keys reads nothing when it cannot tell where the deploying vault is' => sub {
+	my $vault = MockVault->new( url => 'https://vault.nowhere.invalid', data => { key1 => 'MAYBEINCLUSTER' } );
+	my $self  = build_self( vault => $vault );
+	install_run( sub { return ( '', 1 ) } );
+
+	is_deeply( $self->_resolve_seal_keys($NODES), [], 'returns nothing for a name that does not resolve' );
+	is_deeply( $self->_resolve_seal_keys(), [], 'returns nothing when no node address is known' );
+	ok( !$vault->{reads}, 'never reads it' );
+};
+
+subtest '_resolve_seal_keys skips a deploying vault with this cluster\'s cluster_id' => sub {
+	my $vault = MockVault->new( url => 'https://10.9.9.9', data => { key1 => 'INCLUSTERKEY' } );
+	my $self  = build_self( vault => $vault );
+	install_run( sub {
+		my ($cmd) = @_;
+		return ( '{"cluster_id":"cluster-a","sealed":false}', 0 ) if $cmd =~ m{ https://(10\.9\.9\.9|10\.0\.20\.5)/v1/sys/health$};
+		return ( '', 1 );
+	} );
+
+	is_deeply( $self->_resolve_seal_keys($NODES), [], 'returns nothing' );
+	ok( !$vault->{reads}, 'never reads a load balancer in front of this cluster' );
+};
+
+subtest '_unseal_single_target takes the env-name target as the cluster address' => sub {
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	package MockTarget { sub new { bless { url => $_[1] }, $_[0] } sub url { $_[0]{url} } }
+	local *Service::Vault::find_by_target = sub { return ( MockTarget->new('https://10.0.20.5') ) };
+
+	my @stdin;
+	install_run( sub {
+		my ( $cmd, $opts ) = @_;
+		return ( '{"sealed": true}', 2 ) if $cmd =~ /vault status -format=json/;
+		push @stdin, $opts->{stdin} if $cmd =~ /^safe -T \S+ unseal$/ && defined $opts->{stdin};
+		return ( '', 0 );
+	} );
+
+	my $vault = MockVault->new( data => { key1 => 'BACKUPKEYONE' } );
+	is( build_self( vault => $vault )->_unseal_single_target, 1, 'unseals with the backup' );
+	is_deeply( $vault->{reads}, ['/secret/lab/openbao/vault/seal/keys'], 'reads the backup in a vault at another address' );
+	is_deeply( \@stdin, ["BACKUPKEYONE\n"], 'hands the keys to safe on stdin' );
+
+	$vault = MockVault->new( url => 'https://10.0.20.5:443', data => { key1 => 'INCLUSTERKEY' } );
+	my $self = build_self( vault => $vault );
+	$self->{allow_prompts} = 0;
+	$self->_unseal_single_target;
+	ok( !$vault->{reads}, 'reads nothing when the deploying vault is the env-name target' );
 };
 
 done_testing;
