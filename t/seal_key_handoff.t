@@ -681,6 +681,9 @@ subtest 'pre-deploy refuses a static IP match when genesis.unseal_vault_after_de
 	is( $r->{rc}, 0, 'refuses' );
 	ok( !$r->{reads}, 'reads nothing from this cluster' );
 	like( $r->{text}, qr/genesis\.unseal_vault_after_deploy/, 'names the setting' );
+	unlike( $r->{text}, qr/static IP as its address/, 'never asks for a static IP, which cannot help while the setting is false' );
+	like( $r->{text}, qr/Remove that setting, or set it to true/, 'says how to change the setting' );
+	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes/, 'names the override' );
 };
 
 subtest 'pre-deploy deploys a self-hosted cluster that is not initialized yet' => sub {
@@ -711,6 +714,8 @@ subtest 'pre-deploy refuses a deployed environment when no node answers' => sub 
 	like( $r->{text}, qr/Refusing to deploy/, 'says it refuses' );
 	like( $r->{text}, qr/no node of this cluster answered/, 'says why' );
 	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes/, 'names the override' );
+	like( $r->{text}, qr/BOSH reattaches the persistent disks/, 'says recreated VMs get their old disks back' );
+	unlike( $r->{text}, qr/VMs are gone and this deploy creates them anew/, 'never says lost VMs leave nothing to keep' );
 };
 
 subtest 'pre-deploy refuses a deployed environment when a silent node may be initialized' => sub {

@@ -80,7 +80,8 @@ sub perform {
 		  'A record there means an earlier deploy finished.', $exodus ])),
 		[ 'Check that the bastion reaches every node with %s, and deploy again once each one answers.',
 		  'genesis ' . $env->name . ' do status' ],
-		[ 'If the cluster\'s VMs are gone and this deploy creates them anew, nothing is left to keep.' ],
+		[ 'BOSH reattaches the persistent disks to the VMs it recreates, so a cluster whose VMs are gone can come '.
+		  'back initialized. Only a cluster whose persistent disks were deleted has nothing left to keep.' ],
 	);
 
 	my $is_cluster = $service ? $self->_deploying_vault_is_cluster($service) : undef;
@@ -113,16 +114,20 @@ sub perform {
 
 		my $setting = eval { $env->lookup('genesis.unseal_vault_after_deploy', undef) };
 		my $url     = (eval { $service->url }) // 'the deploying vault';
+		my $off     = defined($setting) && !Genesis::Hook::Openbao::SealCustody::_true($setting);
 		return $self->_refuse(
 			'this cluster is initialized, the deploying vault is this OpenBAO, and Genesis will not unseal it after the deploy',
-			(defined($setting) && !Genesis::Hook::Openbao::SealCustody::_true($setting))
-				? [ 'Genesis core unseals its own secrets vault after a deploy, but '.
-				    'genesis.unseal_vault_after_deploy is false for this environment.' ]
-				: [ 'Genesis core unseals its own secrets vault after a deploy only when one of this kit\'s '.
-				    'static IPs is an address of that vault, and the deploying vault at %s is reached through '.
-				    'another address, such as a load balancer, openbao_domain, or openbao.bosh.', $url ],
-			[ 'Give the deploying vault a node\'s static IP as its address, so that Genesis unseals this '.
-			  'cluster after the deploy.' ],
+			$off
+				? ( [ 'Genesis core unseals its own secrets vault after a deploy, but '.
+				      'genesis.unseal_vault_after_deploy is false for this environment.' ],
+				    [ 'Remove that setting, or set it to true, and Genesis unseals this cluster after the deploy '.
+				      'when the deploying vault\'s address is one of the cluster\'s static IPs. Otherwise use the '.
+				      'override below.' ] )
+				: ( [ 'Genesis core unseals its own secrets vault after a deploy only when one of this kit\'s '.
+				      'static IPs is an address of that vault, and the deploying vault at %s is reached through '.
+				      'another address, such as a load balancer, openbao_domain, or openbao.bosh.', $url ],
+				    [ 'Give the deploying vault a node\'s static IP as its address, so that Genesis unseals this '.
+				      'cluster after the deploy.' ] ),
 		);
 	}
 
