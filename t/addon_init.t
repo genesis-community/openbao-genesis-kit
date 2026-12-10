@@ -29,6 +29,12 @@ my @SHARES = map {"FAKESHARE${_}AAAA"} 1 .. 5;
 my $ROOT   = 'FAKEROOTTOKENBBBB';
 my @CIPHERS = map {"FAKECIPHER${_}CCCC"} 1 .. 3;
 
+# No test asks real DNS: no name resolves.
+{
+	no warnings 'redefine', 'once';
+	*Genesis::Hook::Openbao::SealCustody::_lookup_name = sub { return () };
+}
+
 # --- mocks -------------------------------------------------------------------
 
 package MockBosh {
@@ -52,7 +58,7 @@ package MockEnv {
 # call, and can be told to fail at each step.
 package MockProvider {
 	sub new { my ( $c, %a ) = @_; bless { store => {}, calls => [], %a }, $c }
-	sub url { 'https://10.0.0.5:8200' }
+	sub url { $_[0]{url} // 'https://10.0.0.5:8200' }
 	sub status {
 		my ($self) = @_;
 		die "connection refused\n" if $self->{status_dies};
@@ -110,7 +116,7 @@ sub drive {
 
 	my ( @calls, @messages, $printed );
 	local *Genesis::Hook::Addon::Openbao::Init::read_json_from = sub {
-		return ( { Tables => [ { Rows => [ map { { ips => $_ } } sort keys %$nodes ] } ] }, 0 );
+		return ( { Tables => [ { Rows => [ ( map { { instance => "openbao/$_", ips => $_ } } sort keys %$nodes ), @{ $o{extra_rows} // [] } ] } ] }, 0 );
 	};
 	local *Genesis::Hook::Addon::Openbao::Init::info = sub {
 		my $fmt = shift // '';
@@ -265,6 +271,36 @@ subtest 'init refuses when a node already reports itself initialized' => sub {
 
 	$r = drive( nodes => { '10.0.1.7' => '{"initialized":false}', '10.0.1.8' => '{"initialized":true}' } );
 	is( scalar( init_calls($r) ), 0, 'never calls init when any peer is initialized' );
+};
+
+subtest 'init refuses when any node does not answer' => sub {
+	my $r = drive( nodes => { '10.0.1.7' => '{"initialized":false}', '10.0.1.8' => undef } );
+	is( scalar( init_calls($r) ), 0, 'never calls init while a peer is silent' );
+	is( $r->{result}, 0, 'fails' );
+	ok( ( grep {/10\.0\.1\.8/} @{ $r->{messages} } ), 'names the silent node' );
+	ok( !( grep { $_->{op} eq 'set_path' } @{ $r->{provider}{calls} } ), 'writes nothing to the deploying vault' );
+
+	$r = drive( extra_rows => [ { instance => 'openbao/2', ips => '' } ] );
+	is( scalar( init_calls($r) ), 0, 'never calls init while a BOSH row has no IP' );
+	is( $r->{result}, 0, 'fails' );
+	ok( ( grep {m{openbao/2}} @{ $r->{messages} } ), 'names the node with no IP' );
+};
+
+subtest 'init refuses when the deploying vault is this cluster' => sub {
+	for my $url ( 'https://10.0.1.7', 'https://10.0.1.7:443/' ) {
+		my $r = drive( provider => MockProvider->new( url => $url ) );
+		is( scalar( init_calls($r) ), 0, "never calls init with the deploying vault at $url" );
+		is( $r->{result}, 0, 'fails' );
+		ok( !( grep { $_->{op} eq 'set_path' } @{ $r->{provider}{calls} } ), 'writes no probe into the cluster' );
+		ok( ( grep {/is this OpenBAO/} @{ $r->{messages} } ), 'says why' );
+	}
+};
+
+subtest 'init refuses when it cannot tell whether the deploying vault is this cluster' => sub {
+	my $r = drive( provider => MockProvider->new( url => 'https://vault.nowhere.invalid' ) );
+	is( scalar( init_calls($r) ), 0, 'never calls init' );
+	is( $r->{result}, 0, 'fails, which is the safe side for init' );
+	ok( ( grep {/cannot tell/} @{ $r->{messages} } ), 'says why' );
 };
 
 subtest 'init refuses when the deploying vault already holds shares at the path' => sub {

@@ -58,30 +58,41 @@ sub perform {
 	my ( $out, $rc ) = read_json_from( $env->bosh->execute( 'vms', '--json' ) );
 	bail("Failed to get VM information from BOSH") unless $out;
 
-	my @ips = grep {$_} map { ref( $_->{ips} ) eq 'ARRAY' ? $_->{ips}[0] : $_->{ips} } @{ $out->{Tables}[0]{Rows} || [] };
-	bail("No OpenBAO VMs found in deployment") unless @ips;
+	my @rows = grep { ref($_) eq 'HASH' } @{ $out->{Tables}[0]{Rows} || [] };
+	bail("No OpenBAO VMs found in deployment") unless @rows;
 
-	# Every node that answers must still be uninitialized. Initializing one
+	# Every node must answer and still be uninitialized. Initializing one
 	# node of a cluster whose peers are initialized would start a second
-	# cluster, and its shares would replace the shares of the first.
-	my ( $ip, @initialized );
-	for my $node (@ips) {
+	# cluster, and its shares would replace the shares of the first. A node
+	# that does not answer may be an initialized peer that is down, so init
+	# waits for it instead of guessing.
+	my ( $ip, @ips, @initialized, @silent );
+	for my $row (@rows) {
+		my $node = ref( $row->{ips} ) eq 'ARRAY' ? $row->{ips}[0] : $row->{ips};
+		my $name = $row->{instance} // $node // 'an OpenBAO VM';
+		unless ($node) { push @silent, "$name (no IP)"; next }
+		push @ips, $node;
 		my $state = $self->_node_initialized($node);
-		next unless defined $state;
-		if ($state) { push @initialized, $node }
-		else        { $ip //= $node }
+		if    ( !defined $state ) { push @silent, $node }
+		elsif ($state)            { push @initialized, $node }
+		else                      { $ip //= $node }
 	}
 	if (@initialized) {
 		info( "#R{Refusing to initialize OpenBAO:} node(s) %s already report themselves initialized.", join( ', ', @initialized ) );
 		info( "To open an existing cluster, run #G{genesis %s do unseal} instead.", $env->name );
 		return $self->done(0);
 	}
-	bail("Could not find any reachable OpenBAO nodes to initialize.") unless $ip;
+	if (@silent) {
+		info( "#R{Refusing to initialize OpenBAO:} node(s) %s did not answer whether they are initialized.", join( ', ', @silent ) );
+		info( "Init needs every node to answer, so that it never starts a second cluster beside an initialized one. "
+			. "Check them with #G{genesis %s do status}, and run init again once each one answers.", $env->name );
+		return $self->done(0);
+	}
 
 	# Before any share exists, prove that the deploying vault can keep it.
 	my $holder_mode = defined($holders);
 	my $dest = $env->secrets_base() . ( $holder_mode ? 'vault/seal/handoff' : 'vault/seal/keys' );
-	my $provider = $self->_deploying_vault_ready($dest) or return $self->done(0);
+	my $provider = $self->_deploying_vault_ready( $dest, \@ips ) or return $self->done(0);
 
 	info("Attempting to #Y{initialize} OpenBAO via node $ip");
 	my ( undef, $target_rc ) =
@@ -112,14 +123,29 @@ sub _node_initialized {
 }
 # }}}
 
+# _health_at - the unauthenticated sys/health answer at a base URL, or undef {{{
+sub _health_at {
+	my ( $self, $base ) = @_;
+	return undef unless defined $base;
+	my $curl_opts = $ENV{CURLOPTS} // '';
+	my $timeout   = $ENV{TIMEOUT}  // 3;
+	my ( $out, $rc ) = run( { stderr => 0 }, "curl -sk $curl_opts -m$timeout $base/v1/sys/health" );
+	return undef unless $rc == 0 && $out;
+	my $answer = eval { JSON::PP::decode_json($out) };
+	return ref($answer) eq 'HASH' ? $answer : undef;
+}
+# }}}
+
 # _deploying_vault_ready - prove the deploying vault can keep the shares {{{
-# It must resolve, report itself initialized, unsealed, and authenticated,
-# hold nothing at $dest yet, and accept a write under <secrets_base>vault/seal/.
-# An initialized vault that takes a write cannot be the uninitialized cluster
-# we are about to initialize, so this also proves the shares will live
-# outside it. Returns the provider, or undef after explaining the refusal.
+# It must resolve to an address that is not this cluster, report itself
+# initialized, unsealed, and authenticated, hold nothing at $dest yet, and
+# accept a write under <secrets_base>vault/seal/. The address test comes
+# first, so no probe is ever written into this cluster. When the kit cannot
+# tell whether the deploying vault is this cluster, init refuses, because
+# the safe side for init is to make no share at all. Returns the provider,
+# or undef after explaining the refusal.
 sub _deploying_vault_ready {
-	my ( $self, $dest ) = @_;
+	my ( $self, $dest, $nodes ) = @_;
 
 	my $provider = eval { $self->vault };
 	unless ($provider) {
@@ -127,6 +153,19 @@ sub _deploying_vault_ready {
 		return $self->_refuse("no deploying vault answers for this environment ($err).");
 	}
 	my $url = eval { $provider->url } // 'the deploying vault';
+
+	my $is_cluster = Genesis::Hook::Openbao::SealCustody::deploying_vault_is_cluster(
+		$self->env, scalar( eval { $provider->url } ),
+		nodes  => [ @{ $nodes // [] } ],
+		health => sub { $self->_health_at(@_) },
+	);
+	return $self->_refuse(
+		"the deploying vault at #M{$url} is this OpenBAO, and the kit never keeps a share inside the cluster it unseals."
+	) if $is_cluster;
+	return $self->_refuse(
+		"the kit cannot tell whether the deploying vault at #M{$url} is this OpenBAO, because its address does not "
+		. "resolve or no node address is known."
+	) unless defined $is_cluster;
 
 	my $status = eval { $provider->status };
 	$status = 'unreachable - ' . _one_line($@) unless defined $status;
