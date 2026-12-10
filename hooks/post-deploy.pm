@@ -456,6 +456,8 @@ sub _auto_init_if_needed {
 			info("#G{#@{+} OpenBAO initialized successfully!}");
 		} else {
 			info("#Y{!} OpenBAO is initialized, but init reported a problem after that, as described above.");
+			# The recovery init printed is the only one; unseal cannot help.
+			return if $init_hook->{answer_lost};
 		}
 
 		# Init keeps the shares it made in memory, and nothing reads them back

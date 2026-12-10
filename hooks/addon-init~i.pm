@@ -275,8 +275,11 @@ sub _init_holders {
 		return $self->done(0);
 	}
 
+	# Making and encrypting the shares can take a while on a small VM, and
+	# an answer lost to a timeout cannot be asked for again, so this request
+	# gets far longer than an ordinary one.
 	my $curl_opts = $ENV{CURLOPTS} // '';
-	my $timeout   = $ENV{TIMEOUT}  // 30;
+	my $timeout   = $ENV{OPENBAO_INIT_TIMEOUT} || 120;
 	my @curl = ( 'curl', '-sk' );
 	push @curl, split( ' ', $curl_opts ) if $curl_opts;
 	push @curl, ( '-m', $timeout, '-X', 'PUT', '--data-binary', "\@$body_file", "https://$ip/v1/sys/init" );
@@ -288,12 +291,14 @@ sub _init_holders {
 	my $listed  = ref($result) eq 'HASH' && ref( $result->{keys_base64} ) eq 'ARRAY' ? $result->{keys_base64} : [];
 	my @ciphers = grep { defined($_) && !ref($_) && /\A[A-Za-z0-9+\/=]+\z/ } @$listed;
 	my $root    = ref($result) eq 'HASH' && defined( $result->{root_token} ) && !ref( $result->{root_token} ) ? $result->{root_token} : '';
-	unless ( $rc == 0 && @ciphers == $count && @ciphers == @$listed && length($root) ) {
+	# A complete answer is kept whatever curl's exit code says, because the
+	# node cannot be asked for it again.
+	unless ( @ciphers == $count && @ciphers == @$listed && length($root) ) {
 		my @errors = ref($result) eq 'HASH' && ref( $result->{errors} ) eq 'ARRAY' ? @{ $result->{errors} } : ();
 		info( "#R{x} sys/init on %s did not return %d encrypted share(s) and a root token (curl exited %d).", $ip, $count, $rc );
 		info( "  OpenBAO said: %s", _one_line( _scrub( join( '; ', grep { defined && !ref } @errors ), $root ) ) ) if @errors;
 		info("  The rest of the answer is withheld, because it may hold the root token.");
-		info( "  Check whether the node is now initialized with #G{curl -sk https://%s/v1/sys/init} before trying again.", $ip );
+		$self->_explain_lost_init( $ip );
 		return $self->done(0);
 	}
 
@@ -372,6 +377,39 @@ sub _init_holders {
 		info( "#Y{!} The cluster is not fully unsealed. Finish with the holders through #G{genesis %s do unseal}.", $name );
 	}
 	return $self->done(1);
+}
+# }}}
+
+# _explain_lost_init - say what a failed sys/init left behind {{{
+# Asks the node again. When it is now initialized, its shares and root token
+# went out in an answer the kit never got, and OpenBAO cannot make them
+# again. The cluster is brand new and holds no data, so the way back is a
+# fresh cluster on new disks.
+sub _explain_lost_init {
+	my ( $self, $ip ) = @_;
+	my $name  = $self->env->name;
+	my $state = $self->_node_initialized($ip);
+
+	if ( !defined $state ) {
+		info( "  #Y{!} %s does not answer now, so the kit cannot tell whether it was initialized.", $ip );
+		info( "  Check it with #G{curl -sk https://%s/v1/sys/init} before running init again.", $ip );
+		return;
+	}
+	unless ($state) {
+		info( "  %s still reports itself uninitialized, so no share was made, and init can run again.", $ip );
+		return;
+	}
+
+	$self->{initialized} = 1;
+	$self->{answer_lost} = 1;
+	info( "  #R{x} %s now reports itself initialized, but its answer never reached the kit.", $ip );
+	info("  The encrypted shares and the root token went out in that answer, and OpenBAO cannot make them again,");
+	info("  so this cluster can never be unsealed. It is brand new and holds no data, so nothing is lost with it.");
+	info("  Recreate it on fresh disks, and then run init again:");
+	info( "    #G{genesis %s b delete-deployment}", $name );
+	info( "    #G{genesis %s deploy}", $name );
+	info( "    #G{genesis %s do init}", $name );
+	return;
 }
 # }}}
 

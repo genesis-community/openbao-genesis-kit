@@ -68,6 +68,11 @@ subtest 'a holder-mode init that failed after initializing says to unseal' => su
 	like( $r->{text}, qr/do unseal/, 'points at unseal' );
 };
 
+subtest 'an init whose answer was lost points at nothing else' => sub {
+	my $r = auto_init( rc => 0, initialized => 1, answer_lost => 1 );
+	unlike( $r->{text}, qr/do unseal|do init/, 'never points at unseal or init, which cannot help' );
+};
+
 subtest 'a successful init unseals with its shares' => sub {
 	my $r = auto_init( rc => 1, initialized => 1, seal_keys => ['FAKESHAREONE'] );
 	like( $r->{text}, qr/initialized successfully/, 'reports success' );

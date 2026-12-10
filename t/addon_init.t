@@ -130,6 +130,7 @@ sub drive {
 		push @calls, { opts => $opts, args => [@args], cmd => $cmd };
 		if ( $cmd =~ m{^curl .*https://([\d.]+)/v1/sys/init$} && $cmd !~ /-X PUT/ ) {
 			my $answer = $nodes->{$1};
+			$answer = @$answer > 1 ? shift(@$answer) : $answer->[0] if ref($answer) eq 'ARRAY';
 			return defined($answer) ? ( $answer, 0, '' ) : ( '', 7, '' );
 		}
 		return ( '', 0, '' ) if $cmd =~ /^safe target /;
@@ -410,6 +411,46 @@ subtest 'holder mode asks sys/init for PGP-encrypted shares, with the body in a 
 	ok( !( grep { /secret_shares|pgp_keys/ } @{ $put[0]{args} } ), 'the body never goes in argv' );
 	ok( $put[0]{opts}{redact_output}, 'keeps the response out of the trace' );
 	is( $r->{result}, 1, 'reports success once the ciphertexts are stored' );
+};
+
+subtest 'holder mode waits longer than an ordinary request for sys/init' => sub {
+	my $r = drive( params => holder_params(), allow_prompts => 0 );
+	my ($put) = sys_init_calls($r);
+	like( $put->{cmd}, qr/ -m 120 /, 'gives key generation two minutes by default' );
+	local $ENV{OPENBAO_INIT_TIMEOUT} = 300;
+	($put) = sys_init_calls( drive( params => holder_params(), allow_prompts => 0 ) );
+	like( $put->{cmd}, qr/ -m 300 /, 'takes OPENBAO_INIT_TIMEOUT' );
+};
+
+subtest 'holder mode keeps a complete sys/init answer even when curl exits non-zero' => sub {
+	my $r = drive( params => holder_params(), allow_prompts => 0, sys_init_rc => 28 );
+	is( $r->{result}, 1, 'succeeds' );
+	is_deeply( [ map { $r->{provider}{store}{'secret/lab/openbao/vault/seal/handoff'}{"share$_"} } 1 .. 3 ],
+		\@CIPHERS, 'stores every encrypted share' );
+};
+
+subtest 'holder mode explains a lost sys/init answer from a node that is now initialized' => sub {
+	my $r = drive(
+		params        => holder_params(),
+		allow_prompts => 0,
+		nodes         => { '10.0.1.7' => [ '{"initialized":false}', '{"initialized":true}' ] },
+		sys_init_out  => '',
+		sys_init_rc   => 28,
+	);
+	my $text = join( "\n", @{ $r->{messages} } );
+	is( $r->{result}, 0, 'fails' );
+	ok( $r->{self}{initialized} && $r->{self}{answer_lost}, 'tells post-deploy the cluster is initialized and its answer is lost' );
+	like( $text, qr/now reports itself initialized/, 'says the node is initialized' );
+	like( $text, qr/holds no data/, 'says nothing is lost with it' );
+	like( $text, qr/genesis lab-openbao b delete-deployment/, 'names the recreate step' );
+	no_secret_in( 'nothing printed or logged holds a secret', $r->{printed}, @{ $r->{messages} } );
+};
+
+subtest 'holder mode says to try again when a failed sys/init left the node uninitialized' => sub {
+	my $r = drive( params => holder_params(), allow_prompts => 0, sys_init_out => '', sys_init_rc => 7 );
+	is( $r->{result}, 0, 'fails' );
+	ok( !$r->{self}{initialized}, 'does not claim the cluster is initialized' );
+	ok( ( grep {/still reports itself uninitialized/} @{ $r->{messages} } ), 'says init can run again' );
 };
 
 subtest 'holder mode keeps the root token in the safe target, through stdin' => sub {
