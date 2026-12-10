@@ -382,9 +382,46 @@ sub seal_key_report {
 			push @bad, $name;
 			next;
 		}
-		push @keys, $value unless $seen{$value}++;
+		push @keys, $value unless $seen{ _share_bytes($value) }++;
 	}
 	return { keys => \@keys, bad => \@bad };
+}
+# }}}
+
+# share_digests - the SHA-256 digests of a seal keys secret's usable keys {{{
+# Returns a set, { digest => 1 }, so two copies can be compared without
+# keeping a value.  The digests stay in memory and are never logged.
+sub share_digests {
+	my ($data) = @_;
+	return { map { (sha256_hex(_share_bytes($_)) => 1) } @{ seal_key_report($data)->{keys} } };
+}
+# }}}
+
+# _share_bytes - the bytes a share encodes {{{
+# OpenBao prints each share both in hex and in base64, and either can be
+# stored, so the two copies are compared by the bytes they encode.  A
+# value of hex digits with an even length is hex, and anything else is
+# base64.
+sub _share_bytes {
+	my ($value) = @_;
+	return pack('H*', $value) if $value =~ /\A(?:[0-9a-fA-F]{2})+\z/;
+	require MIME::Base64;
+	return MIME::Base64::decode_base64($value);
+}
+# }}}
+
+# unmatched_keys - the usable keys of a copy that another copy does not hold {{{
+# Takes a seal keys secret as read and the share_digests of another copy.
+# Returns the names of the usable keys whose digest the other copy lacks,
+# in key order.  Neither a value nor a digest is returned or logged.
+sub unmatched_keys {
+	my ($data, $digests) = @_;
+	return () unless ref($data) eq 'HASH' && ref($digests) eq 'HASH';
+	return grep {
+		my $value = $data->{$_};
+		$value =~ s/\A\s+|\s+\z//g if defined($value) && !ref($value);
+		defined($value) && !ref($value) && $value =~ /\A[A-Za-z0-9+\/=]+\z/ && !$digests->{ sha256_hex(_share_bytes($value)) };
+	} sort { ($a =~ /(\d+)$/)[0] <=> ($b =~ /(\d+)$/)[0] } grep { /^key\d+$/ } keys %$data;
 }
 # }}}
 

@@ -19,6 +19,7 @@ use FindBin;
 use File::Temp qw(tempdir);
 use Test::More;
 use JSON::PP;
+use Digest::SHA qw(sha256_hex);
 
 require "$FindBin::Bin/../hooks/post-deploy.pm";
 require "$FindBin::Bin/../hooks/pre-deploy.pm";
@@ -700,6 +701,11 @@ subtest 'pre-deploy counts a key copied twice once' => sub {
 	my $r = predeploy_cluster( label => 'dup-key', health => { '10.0.20.5' => $OPEN },
 		data => { key1 => 'KEYONE', key2 => 'KEYONE', key3 => 'KEYTWO' } );
 	is( $r->{rc}, 0, 'refuses, because two distinct keys cannot reach a threshold of 3' );
+	require MIME::Base64;
+	my $b64 = MIME::Base64::encode_base64( pack( 'H*', 'a1b2c3d4e5f60718' ), '' );
+	$r = predeploy_cluster( label => 'dup-encoded', health => { '10.0.20.5' => $OPEN },
+		data => { key1 => 'a1b2c3d4e5f60718', key2 => $b64, key3 => 'KEYTWO' } );
+	is( $r->{rc}, 0, 'refuses, because one share in hex and again in base64 is one key' );
 };
 
 subtest 'pre-deploy refuses when no node gives the threshold' => sub {
@@ -752,6 +758,71 @@ subtest 'pre-deploy says when the read of the handoff record was denied' => sub 
 
 subtest 'pre-deploy deploys a fresh cluster even when the read fails' => sub {
 	is( predeploy_cluster( label => 'denied-fresh', deny => 1 )->{rc}, 1, 'there are no shares to keep yet' );
+};
+
+# --- pre-deploy: the outside copy must be this cluster's --------------------------
+
+# no_value_or_digest - the text shows no value, and no digest of one
+sub no_value_or_digest {
+	my ( $text, @values ) = @_;
+	for my $v (@values) {
+		return 0 if index( $text, $v ) >= 0 || index( $text, sha256_hex($v) ) >= 0;
+	}
+	return 1;
+}
+
+my @IN = ( 'INCLUSTERONE', 'INCLUSTERTWO', 'INCLUSTERTHREE' );
+
+subtest 'pre-deploy refuses an outside copy from an earlier cluster' => sub {
+	my @old = ( 'OLDKEYONE', 'OLDKEYTWO', 'OLDKEYTHREE' );
+	my $r = predeploy_cluster( label => 'stale', health => { '10.0.20.5' => $OPEN }, target => $IN_CLUSTER,
+		data => { key1 => $old[0], key2 => $old[1], key3 => $old[2] } );
+	is( $r->{rc}, 0, 'refuses' );
+	ok( !-e $r->{file}, 'writes no key file' );
+	like( $r->{text}, qr/key1, key2, key3 in the copy/, 'names the keys that do not match' );
+	like( $r->{text}, qr/do not match/, 'says they do not match the cluster\'s own copy' );
+	ok( no_value_or_digest( $r->{text}, @old, @IN ), 'prints no value and no digest of one' );
+	is_deeply( $r->{target_reads}, ['secret/vault/seal/keys'], 'reads the cluster copy through the checked target' );
+};
+
+subtest 'pre-deploy refuses an outside copy with one key from elsewhere' => sub {
+	my $r = predeploy_cluster( label => 'part-stale', health => { '10.0.20.5' => $OPEN }, target => $IN_CLUSTER,
+		data => { key1 => $IN[0], key2 => $IN[1], key3 => 'OLDKEYTHREE' } );
+	is( $r->{rc}, 0, 'refuses' );
+	like( $r->{text}, qr{and key3 in the copy at /?secret/lab/openbao/vault/seal/keys does not match}, 'names only the key that differs' );
+	ok( no_value_or_digest( $r->{text}, 'OLDKEYTHREE', @IN ), 'prints no value and no digest of one' );
+};
+
+subtest 'pre-deploy hands on an outside copy that matches the cluster copy' => sub {
+	my $r = predeploy_cluster( label => 'match', health => { '10.0.20.5' => $OPEN }, target => $IN_CLUSTER,
+		data => { key1 => $IN[2], key2 => "$IN[0]\n", key3 => $IN[1] } );
+	is( $r->{rc}, 1, 'goes ahead, whatever the key order and a trailing newline' );
+	is( read_file( $r->{file} ), join( "\n", $IN[2], $IN[0], $IN[1] ), 'writes the outside copy' );
+	ok( no_value_or_digest( $r->{text}, @IN ), 'prints no value and no digest of one' );
+};
+
+subtest 'pre-deploy matches a share stored in hex against the same share in base64' => sub {
+	my @hex = ( 'a1b2c3d4e5f60718', '0102030405060708', 'f0e1d2c3b4a59687' );
+	require MIME::Base64;
+	my @b64 = map { my $b = MIME::Base64::encode_base64( pack( 'H*', $_ ), '' ); $b } @hex;
+	my $r = predeploy_cluster( label => 'hex-b64', health => { '10.0.20.5' => $OPEN },
+		target => { url => 'https://10.0.20.5', data => { key1 => $hex[0], key2 => $hex[1], key3 => $hex[2] } },
+		data => { key1 => $b64[0], key2 => $b64[1], key3 => $b64[2] } );
+	is( $r->{rc}, 1, 'goes ahead' );
+	ok( no_value_or_digest( $r->{text}, @hex, @b64 ), 'prints no value and no digest of one' );
+};
+
+subtest 'pre-deploy hands on the outside copy when the cluster holds none' => sub {
+	my $r = predeploy_cluster( label => 'no-inside', health => { '10.0.20.5' => $OPEN }, target => { url => 'https://10.0.20.5', data => {} },
+		data => { key1 => 'KEYONE', key2 => 'KEYTWO', key3 => 'KEYTHREE' } );
+	is( $r->{rc}, 1, 'goes ahead, as for a cluster this kit initialized' );
+};
+
+subtest 'pre-deploy says when it could not compare with the cluster copy' => sub {
+	my $r = predeploy_cluster( label => 'no-compare', health => { '10.0.20.5' => $OPEN }, target => { %$IN_CLUSTER, deny => 1 },
+		data => { key1 => 'KEYONE', key2 => 'KEYTWO', key3 => 'KEYTHREE' } );
+	is( $r->{rc}, 1, 'goes ahead, because the copy reaches the threshold' );
+	like( $r->{text}, qr/could not compare/, 'says the comparison did not happen' );
 };
 
 done_testing;

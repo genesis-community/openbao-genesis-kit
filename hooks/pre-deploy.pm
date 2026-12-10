@@ -146,6 +146,32 @@ sub perform {
 					$threshold, $path, scalar(@$keys)),
 				[ 'A copy that cannot reach the threshold cannot unseal the cluster once the deploy restarts it.' ],
 			) if @$keys < $threshold;
+
+			# While the cluster's own copy can still be read, every key outside
+			# must be one of its keys, which catches a copy left by an earlier
+			# cluster. Only digests are compared, and none is printed.
+			my $source = $self->_in_cluster_copy;
+			if ($source->{status} eq 'present') {
+				my @stale = Genesis::Hook::Openbao::SealCustody::unmatched_keys($data, $source->{digests});
+				return $self->_refuse_without_outside_copy($base, $service, $unsealed,
+					sprintf('%s in the copy at %s %s not match any key in the cluster\'s own copy at secret/vault/seal/keys',
+						join(', ', @stale), $path, @stale == 1 ? 'does' : 'do'),
+					[ 'The outside copy may belong to an earlier cluster, or a copy may have failed partway. A key '.
+					  'that does not match cannot unseal the cluster once the deploy restarts it.' ],
+				) if @stale;
+				info('[[  - >>each unseal key at %s matches a key in the cluster\'s own copy', $path);
+			} elsif ($source->{status} eq 'absent') {
+				info('[[  - >>the cluster holds no copy of its own to compare with the keys at %s', $path);
+			} else {
+				info(
+					'[[  - #Yr{#@{!} warning} >>the kit could not compare the keys at %s with the cluster\'s own copy, '.
+					'because %s',
+					$path,
+					$source->{status} eq 'elsewhere'  ? 'the safe target ' . $env->name . ' does not reach this cluster' :
+					$source->{status} eq 'unreadable' ? 'the read through the safe target ' . $env->name . ' did not finish' :
+					'the kit could not check that the safe target ' . $env->name . ' reaches this cluster'
+				);
+			}
 		}
 
 		info(
@@ -320,12 +346,12 @@ sub _refuse_without_outside_copy {
 # the safe target named after the environment, and only after that target
 # reports the same cluster_id as a node, so it never reads another vault.
 # Returns { status => ... } with one of these statuses:
-#   present     the copy is there, with report => its seal_key_report
+#   present     the copy is there, with digests => its share_digests
 #   absent      the target reaches this cluster, and nothing is stored there
 #   unreadable  the read did not finish, with failed => 'denied' or 'failed'
 #   elsewhere   the target reports another cluster_id
 #   unverified  there is no target, or no cluster_id to compare
-# The values stay in memory, and nothing here prints one.
+# Only digests are kept, in memory, and nothing here prints a value or one.
 sub _in_cluster_copy {
 	my ($self) = @_;
 	return $self->{in_cluster_copy} if $self->{in_cluster_copy};
@@ -345,9 +371,10 @@ sub _in_cluster_copy {
 
 	my ($data, $failed) = $self->_read_secret($target, 'secret/vault/seal/keys');
 	return $self->{in_cluster_copy} = { status => 'unreadable', failed => $failed } if $failed;
-	my $report = Genesis::Hook::Openbao::SealCustody::seal_key_report($data);
-	return $self->{in_cluster_copy} = @{ $report->{keys} }
-		? { status => 'present', report => $report }
+	my $digests = Genesis::Hook::Openbao::SealCustody::share_digests($data);
+	undef $data;
+	return $self->{in_cluster_copy} = %$digests
+		? { status => 'present', digests => $digests }
 		: { status => 'absent' };
 }
 # }}}
