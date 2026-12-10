@@ -44,9 +44,7 @@ Deploy:
 genesis deploy my-env
 ```
 
-On first deploy, the kit automatically initializes and unseals the cluster. The
-seal keys are stored at `secret/vault/seal/keys` for automatic unsealing on
-subsequent deploys.
+On first deploy, the kit automatically initializes and unseals the cluster. It stores the unseal shares in the deploying vault at `<secrets_base>vault/seal/keys`, never inside OpenBAO itself, and later deploys read them from there to unseal every node. With `params.seal_holders` set, OpenBAO encrypts each share to a named holder instead, and the holders unseal the cluster. See [Unseal Key Custody](MANUAL.md#unseal-key-custody) in the manual.
 
 After deployment, target and authenticate:
 

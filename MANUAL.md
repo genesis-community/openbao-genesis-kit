@@ -105,6 +105,25 @@ The following features are supported by this kit:
   serving certificate with a SAN other than `openbao_domain`. A mismatch makes
   `retry_join` fail TLS verification and the cluster never forms HA.
 
+- `seal_holders` - These are the people who each hold one unseal share. When this is set, init has OpenBAO encrypt each share to its holder's PGP key, so no plain share ever exists. Each holder is a map with a `name`, a `fingerprint`, and a `pgp_public_key`. The fingerprint is the 40 hex characters of the holder's key, and the kit records it next to the share so each holder can confirm which key their share was encrypted to. The key is the base64 form of the holder's binary, unarmored public key on one line, which `gpg --export <fingerprint> | base64 | tr -d '\n'` prints. Holder N receives share N. The check hook refuses a list with fewer than three holders, a holder with a missing field, a fingerprint that is not 40 hex characters, two holders with the same fingerprint, and a key that is not base64 on one line. It is unset by default, which keeps the default mode that [Unseal Key Custody](#unseal-key-custody) describes.
+
+  ```yaml
+  params:
+    seal_holders:
+      - name: holder-one
+        fingerprint: 0123456789ABCDEF0123456789ABCDEF01234567
+        pgp_public_key: <base64 of holder-one's binary public key>
+      - name: holder-two
+        fingerprint: 89ABCDEF0123456789ABCDEF0123456789ABCDEF
+        pgp_public_key: <base64 of holder-two's binary public key>
+      - name: holder-three
+        fingerprint: FEDCBA9876543210FEDCBA9876543210FEDCBA98
+        pgp_public_key: <base64 of holder-three's binary public key>
+    seal_threshold: 2
+  ```
+
+- `seal_threshold` - This is how many holders it takes to unseal the cluster. Only holder mode uses it, so the check hook refuses it without `seal_holders`. It must be a whole number from 2 up to the number of holders, and it defaults to `3`.
+
 ## OCFP-specific Parameters
 
 - `ocfp-subnet-prefix` - specifies the subnet prefix for subnets that will be
@@ -129,9 +148,7 @@ params:
 
 ## Available Addons
 
-- `init` - Initializes the OpenBAO cluster. This can only be run once, as it
-  formats the storage backend and generates seal keys for protecting the
-  cluster.
+- `init` - Initializes the OpenBAO cluster. It can run only once, because it formats the storage backend and generates the unseal shares that protect the cluster. Before it makes any share, it checks that the deploying vault answers, is unsealed, and accepts a write, and that no node of this cluster is initialized yet, and it refuses when any of that fails. Where the shares go depends on `seal_holders`, as [Unseal Key Custody](#unseal-key-custody) describes.
 
 - `target` - Sets up a `safe` target for this OpenBAO cluster, named after
   the environment, and prompts for authentication. Takes an optional
@@ -143,7 +160,65 @@ params:
 
 - `seal` - Seals the OpenBAO cluster.
 
-- `unseal` - Unseals the OpenBAO cluster.
+- `unseal` - Unseals every node of the OpenBAO cluster. It uses the shares a deploy hands over, then the copy in the deploying vault, and otherwise prompts for them, which is where holders enter their decrypted shares. After a holder-mode init, the first unseal also creates the `secret` KV v2 mount.
+
+## Unseal Key Custody
+
+The kit never keeps an unseal share inside the OpenBAO that the share unseals. A sealed vault cannot be read, so a copy inside it can never help to unseal it, and anyone who can read that copy while the vault is open holds the keys to it.
+
+### Default mode
+
+Without `seal_holders`, `genesis <env> do init` runs `safe init`, which unseals the cluster and creates the `secret` mount. The kit then writes the shares as `key1` through `keyN` to the deploying vault at `<secrets_base>vault/seal/keys`, reads them back, and compares digests. The deploying vault is the one Genesis deploys this environment from. Init proves it is not this OpenBAO before it starts, because the deploying vault has to be initialized while this cluster is not. If the write or the check fails, init prints the shares once as the only copy and exits non-zero, so we store them outside the cluster straight away. The root token stays in the `safe` target named after the environment, and init never prints it in this mode.
+
+Later deploys read that copy before BOSH runs, and post-deploy uses it to unseal every node. The pre-deploy hook and the unseal addon read it only when the deploying vault is somewhere other than this OpenBAO. They treat the deploying vault as this cluster when its URL names one of the cluster's IPs, the environment's `safe` target, or `openbao_domain`, and in that case they read nothing and fall back to a prompt.
+
+### Holder mode
+
+With `seal_holders` set, init does not call `safe init`. It sends the node's `sys/init` the holders' public keys, and OpenBAO returns each share already encrypted to its holder's key, so no plain share exists anywhere. The kit writes the encrypted shares to the deploying vault at `<secrets_base>vault/seal/handoff`, as `share1` through `shareN` next to `holder1` through `holderN`, `fingerprint1` through `fingerprintN`, `threshold`, `shares`, and `initialized_at`. The root token goes to the `safe` target. If the deploying vault cannot keep the shares, or `safe` cannot keep the token, init prints that copy once and exits non-zero.
+
+The cluster is still sealed after init. Each holder fetches their own share and decrypts it with their private key, which looks like this for holder 1:
+
+```bash
+safe get <secrets_base>vault/seal/handoff:share1 | base64 -d | gpg -d
+```
+
+When `genesis <env> do init` runs from a terminal, it asks a quorum of holders to enter their decrypted shares. It then unseals every node and creates the `secret` KV v2 mount and the `secret/handshake` entry that `safe init` would have made. When init runs without a terminal, as the automatic init in a deploy can, or when fewer holders than the threshold enter a share, the cluster stays sealed. A quorum of holders then finishes the job with this command, and that first unseal creates the `secret` mount:
+
+```bash
+genesis <env> do unseal
+```
+
+No plain share is stored anywhere in this mode, so a deploy cannot unseal the cluster on its own. After each deploy, the holders enter their shares at the deploy's prompt or run `genesis <env> do unseal`.
+
+### Removing an existing in-cluster copy
+
+Environments that earlier kit versions initialized keep a plain copy at `secret/vault/seal/keys` inside the OpenBAO, with a `secret/vault/seal/initialized` marker next to it. Moving the environment's secrets into its own OpenBAO may also have copied `<secrets_base>vault/seal/keys` in. This kit version stops reading those copies, but it never removes them, because removal is a deliberate step that has to happen in this order, with each step waiting for the one before it:
+
+1. The tool that moves secrets into this OpenBAO no longer copies `vault/seal/` paths, so no new copy arrives.
+
+2. If this OpenBAO is the secrets vault Genesis deploys it from, the bastion runs a Genesis version that takes unseal shares from the operator. An older Genesis looks for the shares inside the vault before every deploy of it and stops when it finds none.
+
+3. We deploy the environment with this kit version. It initializes nothing, the BOSH diff is empty, and the kit stops reading the in-cluster copy.
+
+4. We check that the copy outside the cluster, in the vault that deployed this OpenBAO before it held its own secrets, matches the in-cluster copy. The comparison uses digests and never prints a value. When the outside copy is missing or differs, we stop and restore it first.
+
+5. Each share is encrypted to a holder, and the handoff is recorded.
+
+6. A quorum of holders unseals one restarted standby node with their decrypted shares, which proves the handoff works.
+
+7. We destroy the in-cluster paths with every version and their metadata, because a plain delete on KV v2 keeps the old versions. Then we confirm that they are gone by listing key names, which prints no value:
+
+   ```bash
+   safe -T <env> vault kv metadata delete secret/vault/seal/keys
+   safe -T <env> vault kv metadata delete secret/vault/seal/initialized
+   safe -T <env> vault kv list secret/vault/seal
+   ```
+
+   Where a migration copied `<secrets_base>vault/seal/keys` into this OpenBAO, we remove that path the same way.
+
+8. The copy outside the cluster stays until the environment is decommissioned, and decommissioning removes that last plain copy.
+
+Copies also survive outside any vault, in Raft snapshots and backups of the OpenBAO, in Genesis trace logs, and in terminal scrollback. Only a rekey makes those worthless.
 
 ## Certificate Management
 
@@ -258,14 +333,11 @@ The kit also sets the seal type to `shamir` for every deployment, resolute or no
 
 ## Caveats
 
-Each OpenBAO installation will have its own seal keys and initial root token.
-The natural inclination will be to store these _in_ the vault, but that's a
-bad idea. Use an external password manager instead, like 1password or LastPass.
+Each OpenBAO installation has its own unseal shares and initial root token. Never store the shares inside the OpenBAO they unseal, because a sealed vault cannot hand them back, and anyone who reads them while it is open holds the keys to it. The kit keeps them in the deploying vault, or encrypted to named holders, as [Unseal Key Custody](#unseal-key-custody) describes. Any other copy belongs in a password manager or another store outside this cluster.
 
-Every time OpenBAO is deployed, whether to pick up configuration changes or to
-upgrade the operating system (stemcell), the cluster will protectively seal
-itself. An operator **must** intervene to unseal it, or it will remain
-inaccessible.
+Every time OpenBAO is deployed, whether to pick up configuration changes or to upgrade the operating system (stemcell), the cluster protectively seals itself. Post-deploy unseals it with the shares from the deploying vault when it has them. Otherwise an operator, or a quorum of holders, **must** run `genesis <env> do unseal`, or the cluster stays inaccessible.
+
+An environment that this kit version initializes has no share inside its OpenBAO. Until the bastion runs a Genesis version that takes unseal shares from the operator, such an OpenBAO must not become the secrets vault Genesis deploys it from, because Genesis looks for the shares inside that vault before each deploy of it and stops when it finds none.
 
 After a successful deploy, post-deploy creates a read-only `doomsday` AppRole in OpenBAO, so that a Doomsday deployment can scan it for certificates. Every deploy issues a new secret ID and destroys the earlier ones, and it stores `doomsday_approle_id`, `doomsday_approle_secret`, and `doomsday_approle_secret_accessor` in this environment's exodus data in the deploying vault, the same place the vault kit stores them. The secrets reach `safe` on stdin and never appear on a command line.
 
