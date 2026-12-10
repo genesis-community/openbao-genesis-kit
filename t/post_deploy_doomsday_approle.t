@@ -89,7 +89,13 @@ sub install_run {
 			return (encode_json($opts{roles} // []), 0);
 		}
 		if ($cmd =~ /vault list -format=json auth\/approle\/role\/doomsday\/secret-id$/) {
-			return ('', 2, 'No value found at auth/approle/role/doomsday/secret-id') unless @{$opts{accessors} // []};
+			# An empty list is what bao answers with no secret IDs: it prints
+			# {} and exits 2, and safe adds its own "!! exit status 2".
+			# Older vault builds said "No value found" instead.
+			unless (@{$opts{accessors} // []}) {
+				return ('', 2, 'No value found at auth/approle/role/doomsday/secret-id') if $opts{no_value_found};
+				return ("{}\n", 2, "!! exit status 2\n");
+			}
 			return (encode_json($opts{accessors}), 0);
 		}
 		return ('Success! Uploaded policy: doomsday', 0) if $cmd =~ /vault policy write doomsday -$/;
@@ -146,6 +152,21 @@ subtest 'stores the approle in the deploying vault exodus, through stdin' => sub
 };
 
 # --- skips when the role and its exodus copy are already there ---------------
+
+subtest 'treats an empty secret ID list as none, in either form' => sub {
+	for my $form ('bao prints {}', 'vault says No value found') {
+		my $provider = MockProvider->new;
+		my $self     = build_self(provider => $provider);
+		my $calls    = install_run(roles => [], ($form =~ /No value/ ? (no_value_found => 1) : ()));
+
+		$self->_setup_doomsday_approle;
+
+		my @sets = grep {$_->{args}[0] eq 'set'} @{$provider->{queries}};
+		is(scalar(@sets), 2, "writes the role ID and the secret ID ($form)");
+		ok(!(grep {join(' ', @{$_->{args}}) =~ /secret-id-accessor\/destroy/} @$calls),
+			"destroys nothing when no secret ID exists ($form)");
+	}
+};
 
 subtest 'leaves an existing role alone when exodus already holds it' => sub {
 	my $provider = MockProvider->new(has => {
@@ -204,6 +225,23 @@ subtest 'skips without touching OpenBAO when no deploying vault resolves' => sub
 	ok($ok, 'does not die');
 	ok(!(grep {join(' ', @{$_->{args}}) =~ /auth enable|policy write|vault write/} @$calls),
 		'changes nothing on the deployed OpenBAO');
+};
+
+subtest 'reads only an empty object with exit 2 as no secret IDs' => sub {
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	my @answer;
+	local *Genesis::Hook::PostDeploy::Openbao::run = sub { return @answer };
+	my $list = \&Genesis::Hook::PostDeploy::Openbao::_doomsday_secret_id_accessors;
+
+	@answer = ("{}\n", 2, "!! exit status 2\n");
+	is_deeply([$list->('lab-mgmt')], [1], 'an empty object with exit 2 is an empty list');
+	@answer = (qq({"errors":["permission denied"]}\n), 2, "!! exit status 2\n");
+	is(($list->('lab-mgmt'))[0], undef, 'an object that says something is a failure');
+	@answer = ("{}\n", 1, "!! dial tcp: connection refused\n");
+	is(($list->('lab-mgmt'))[0], undef, 'an empty object with another exit code is a failure');
+	@answer = (encode_json([ACCESSOR]), 0, '');
+	is_deeply([$list->('lab-mgmt')], [1, ACCESSOR], 'a list is read as accessors');
 };
 
 done_testing;

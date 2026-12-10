@@ -320,7 +320,8 @@ sub _set_secret_on_stdin {
 
 # _doomsday_secret_id_accessors - accessors of every doomsday secret_id {{{
 # Returns (1, @accessors), or (undef, $error) when they can't be listed.
-# OpenBAO answers a list with nothing in it with "No value found".
+# A list with nothing in it is not an error, though both CLIs exit 2 for
+# it: bao prints an empty JSON object, {}, and vault says "No value found".
 sub _doomsday_secret_id_accessors {
 	my ($name) = @_;
 	my ($out, $rc, $err) = run({ stderr => 0 },
@@ -328,7 +329,9 @@ sub _doomsday_secret_id_accessors {
 	);
 	my $text = join(' ', grep {defined} $out, $err);
 	return (1) if $rc != 0 && $text =~ /No value found/i;
-	my $list = $rc == 0 ? eval {JSON::PP::decode_json($out)} : undef;
+	my $list = eval {JSON::PP::decode_json($out // '')};
+	return (1) if $rc == 2 && ref($list) eq 'HASH' && !%$list;
+	$list = undef unless $rc == 0;
 	return (1, grep {defined && !ref && /\S/} @$list) if ref($list) eq 'ARRAY';
 	$text =~ s/\s+/ /g;
 	return (undef, $text =~ /\S/ ? $text : "safe exited $rc");
