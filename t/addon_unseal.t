@@ -657,8 +657,8 @@ sub drive_mount {
 		return ( '', 1 );
 	} );
 	my $vault  = MockVault->new( handoff => $o{handoff}, mounted => $o{mounted} );
-	my $self   = build_self( seal_keys => ['HANDEDKEYONE'], vault => $vault );
-	$self->{allow_prompts} = 0;
+	my $self   = build_self( seal_keys => $o{manual} ? [] : ['HANDEDKEYONE'], vault => $vault );
+	$self->{allow_prompts} = $o{manual} ? 1 : 0;
 	my $result = $o{no_bosh} ? $self->_unseal_single_target : $self->perform;
 	return { result => $result, calls => $calls, vault => $vault };
 }
@@ -716,6 +716,13 @@ subtest 'unseal creates no mount through a safe target that reaches another clus
 		ok( !$r->{vault}{writes}, 'records nothing' );
 		is( $r->{result}, 1, 'still reports the unseal a success' );
 	}
+};
+
+subtest 'the single-target unseal creates the secret mount after keys entered by hand' => sub {
+	my $r = drive_mount( handoff => 1, no_bosh => 1, manual => 1 );
+	ok( ( grep { $_->{cmd} =~ /^safe -T lab-openbao unseal$/ && $_->{opts}{interactive} } @{ $r->{calls} } ), 'asks for the keys' );
+	ok( ( grep { $_->{cmd} =~ /vault secrets enable -path=secret kv-v2/ } @{ $r->{calls} } ), 'creates the mount' );
+	is( $r->{vault}{writes}[0][1]{cluster_id}, 'cluster-a', 'records it for this cluster' );
 };
 
 subtest 'the single-target unseal also creates the secret mount' => sub {
