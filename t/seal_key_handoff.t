@@ -22,6 +22,7 @@ use Test::More;
 require "$FindBin::Bin/../hooks/post-deploy.pm";
 require "$FindBin::Bin/../hooks/pre-deploy.pm";
 require "$FindBin::Bin/../hooks/addon-unseal~u.pm";
+require "$FindBin::Bin/../hooks/addon-init~i.pm";
 
 my $tmp = tempdir( CLEANUP => 1 );
 
@@ -138,6 +139,78 @@ subtest '_unseal_all_nodes reports failure when the addon dies or leaves nodes s
 		local *Genesis::Hook::Addon::Openbao::Unseal::perform = sub { die "boom\n" };
 		is( $self->_unseal_all_nodes( ['KEYONE'] ), 0, 'returns 0 when the addon dies' );
 	}
+};
+
+# --- post-deploy: auto-init hands the in-memory shares to every node ---------------
+
+package MockInitKit { sub new { bless {}, shift } sub path { "$FindBin::Bin/../hooks/$_[1]" =~ s{/hooks/hooks/}{/hooks/}r } }
+
+sub drive_auto_init {
+	my (%o) = @_;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local $ENV{GENESIS_ENVIRONMENT} = 'lab-openbao';
+
+	my @cmds;
+	local *Genesis::Hook::PostDeploy::Openbao::run = sub {
+		my $opts = ( ref( $_[0] ) eq 'HASH' ) ? shift : {};
+		my $cmd  = join( ' ', @_ );
+		push @cmds, $cmd;
+		return ( "Initialized    false\nSealed    true", 2 ) if $cmd =~ /vault status$/;
+		return ( '', 1 );
+	};
+
+	my %init_opts;
+	local *Genesis::Hook::Addon::Openbao::Init::init = sub {
+		my ( $class, %opts ) = @_;
+		%init_opts = %opts;
+		return bless { %{ $o{init_state} // {} } }, $class;
+	};
+	local *Genesis::Hook::Addon::Openbao::Init::perform = sub { return $o{init_rc} // 1 };
+
+	my ( $handed, $unseals ) = ( undef, 0 );
+	local *Genesis::Hook::PostDeploy::Openbao::_unseal_all_nodes = sub { $unseals++; $handed = $_[1]; return 1 };
+
+	my @messages;
+	local *Genesis::Hook::PostDeploy::Openbao::info = sub {
+		my $fmt = shift // '';
+		push @messages, @_ ? sprintf( $fmt, @_ ) : $fmt;
+	};
+
+	my $self = bless { kit => MockInitKit->new, env => 'env', interactive => $o{interactive} }, 'Genesis::Hook::PostDeploy::Openbao';
+	$self->_auto_init_if_needed;
+	return { cmds => \@cmds, handed => $handed, unseals => $unseals, init_opts => \%init_opts, messages => \@messages };
+}
+
+subtest 'auto-init unseals every node with the shares init kept in memory' => sub {
+	my $r = drive_auto_init( init_state => { seal_keys => [ 'SHAREONE', 'SHARETWO', 'SHARETHREE' ] } );
+	is_deeply( $r->{handed}, [ 'SHAREONE', 'SHARETWO', 'SHARETHREE' ], 'hands the in-memory shares to the per-node unseal' );
+	my @seal_reads = grep { m{^safe .*\b(exists|get)\b.*vault/seal} } @{ $r->{cmds} };
+	is( scalar @seal_reads, 0, 'never asks the cluster for a seal path' );
+	ok( !( grep {/\bsafe .*\bunseal\b/} @{ $r->{cmds} } ), 'never unseals only the safe target' );
+};
+
+subtest 'auto-init passes the deploy prompt setting to init' => sub {
+	is( drive_auto_init()->{init_opts}{allow_prompts}, 0, 'forbids prompts when the deploy is not interactive' );
+	is( drive_auto_init( interactive => 1 )->{init_opts}{allow_prompts}, 1, 'allows them when it is' );
+};
+
+subtest 'auto-init without in-memory shares says how to unseal' => sub {
+	my $r = drive_auto_init( init_state => {} );
+	is( $r->{unseals}, 0, 'unseals nothing' );
+	ok( ( grep {/genesis lab-openbao do unseal/} @{ $r->{messages} } ), 'names genesis <env> do unseal' );
+	ok( !( grep { m{vault/seal} } @{ $r->{cmds} } ), 'never asks the cluster for a seal path' );
+};
+
+subtest 'auto-init leaves a cluster that init already unsealed alone' => sub {
+	my $r = drive_auto_init( init_state => { unsealed => 1 } );
+	is( $r->{unseals}, 0, 'unseals nothing more' );
+};
+
+subtest 'auto-init reports a failed init without unsealing' => sub {
+	my $r = drive_auto_init( init_rc => 0, init_state => { seal_keys => ['SHAREONE'] } );
+	is( $r->{unseals}, 0, 'unseals nothing' );
+	ok( ( grep {/initialization failed/i} @{ $r->{messages} } ), 'says init failed' );
 };
 
 # --- pre-deploy: falls back to the deploying vault backup ---------------------------

@@ -430,60 +430,38 @@ sub _auto_init_if_needed {
 		info("");
 		info("Detected #Y{uninitialized OpenBAO} - running automatic initialization...");
 
-		# Load and run the init addon
+		# Load and run the init addon. It may prompt holders for their shares
+		# only when the deploy itself may prompt.
 		require $self->{kit}->path('hooks/addon-init~i.pm');
 		my $init_hook = Genesis::Hook::Addon::Openbao::Init->init(
 			kit => $self->{kit},
 			env => $self->{env},
 			script => 'init',
-			args => []
+			args => [],
+			allow_prompts => $self->{interactive} ? 1 : 0,
 		);
 
 		my $init_rc = $init_hook->perform();
 
-		if ($init_rc) {
-			info("#G{#@{+} OpenBAO initialized successfully!}");
-
-			# The init addon stores seal keys, so we should be able to unseal now
-			my ($check_out, $check_rc) = run({ stderr => 0 },
-				'safe', '-T', $ENV{GENESIS_ENVIRONMENT}, 'exists', 'secret/vault/seal/keys'
-			);
-
-			if ($check_rc == 0) {
-				info("");
-				info("Attempting to unseal the newly initialized OpenBAO...");
-
-				# Get seal keys and unseal
-				my @keys;
-				for (my $i = 1; $i <= 5; $i++) {
-					my ($key_out, $key_rc) = run({ stderr => 0, redact_output => 1 },
-						'safe', '-T', $ENV{GENESIS_ENVIRONMENT}, 'get', "secret/vault/seal/keys:key$i"
-					);
-					if ($key_rc == 0 && $key_out) {
-						chomp($key_out);
-						push @keys, $key_out;
-					}
-				}
-
-				if (@keys) {
-					my $keys_content = join("\n", @keys);
-					my ($unseal_out, $unseal_rc) = run(
-						{ stdin => $keys_content, stderr => 1 },
-						'safe', '-T', $ENV{GENESIS_ENVIRONMENT}, 'unseal'
-					);
-
-					if ($unseal_rc == 0) {
-						info("#G{#@{+} OpenBAO unsealed successfully!}");
-						$self->_unseal_all_nodes(\@keys);
-					} else {
-						info("#Y{WARNING:} Failed to unseal OpenBAO automatically");
-						info("You can unseal manually with: #G{genesis do $ENV{GENESIS_ENVIRONMENT} -- unseal}");
-					}
-				}
-			}
-		} else {
+		unless ($init_rc) {
 			info("#R{ERROR:} Automatic initialization failed");
-			info("You can initialize manually with: #G{genesis do $ENV{GENESIS_ENVIRONMENT} -- init}");
+			info("You can initialize manually with: #G{genesis %s do init}", $ENV{GENESIS_ENVIRONMENT});
+			return;
+		}
+
+		info("#G{#@{+} OpenBAO initialized successfully!}");
+
+		# Init keeps the shares it made in memory, and nothing reads them back
+		# from the cluster, which never holds a copy.
+		my $shares = $init_hook->{seal_keys};
+		if (ref($shares) eq 'ARRAY' && @$shares) {
+			info("");
+			info("Unsealing every node of the newly initialized OpenBAO...");
+			$self->_unseal_all_nodes($shares);
+		} elsif (!$init_hook->{unsealed}) {
+			info("");
+			info("OpenBAO is initialized and still sealed.");
+			info("Unseal it with: #G{genesis %s do unseal}", $ENV{GENESIS_ENVIRONMENT});
 		}
 	}
 }

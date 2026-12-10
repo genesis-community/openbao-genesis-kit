@@ -6,10 +6,20 @@ use warnings;    # Genesis min perl version is 5.20
 # Only needed for development
 BEGIN { push @INC, $ENV{GENESIS_LIB} ? $ENV{GENESIS_LIB} : $ENV{HOME} . '/.genesis/lib' }
 
-use Genesis qw/bail info run read_json_from /;
+use Genesis qw/bail info run read_json_from/;
 
 use parent qw(Genesis::Hook::Addon);
 use JSON::PP;
+use Digest::SHA qw(sha256_hex);
+use File::Basename qw(dirname);
+use POSIX qw(strftime);
+
+require(dirname(__FILE__) . '/_seal_custody.pm');
+
+# Options for every run() that can carry a share or the root token: stderr
+# is kept apart, and the output stays out of the trace and out of any error
+# message Genesis builds from it.
+my %SECRET_RUN = ( stderr => 0, redact => 1, redact_output => 1, output => 'conceal' );
 
 sub init {
 	my $class = shift;
@@ -20,8 +30,13 @@ sub init {
 
 sub cmd_details {
 	return
-"Initialize a new OpenBAO cluster, setting up a new set of seal keys and an initial root token.\n"
-	  . "This should only be done once per deployment.\n";
+		"Initialize a new OpenBAO cluster, making its unseal shares and initial root token.\n"
+	. "This should only be done once per deployment.\n"
+	. "No share is ever kept inside the cluster it unseals. By default the shares\n"
+	. "go to the deploying vault at <secrets_base>vault/seal/keys. With\n"
+	. "params.seal_holders, each share is encrypted to its holder's PGP key and\n"
+	. "only the ciphertexts are kept, at <secrets_base>vault/seal/handoff.\n"
+	. "Init refuses before it starts when the deploying vault cannot take them.\n";
 }
 
 sub perform {
@@ -30,404 +45,236 @@ sub perform {
 
 	info("");
 
-	# Try to find an OpenBAO node to initialize
-	my ( $out, $rc ) = read_json_from( $self->env->bosh->execute( 'vms', '--json' ) );
+	my $holders   = $env->lookup('params.seal_holders');
+	my $threshold = $env->lookup('params.seal_threshold');
+	if ( my @errors = Genesis::Hook::Openbao::SealCustody::seal_holder_errors( $holders, $threshold ) ) {
+		info("#R{Refusing to initialize OpenBAO:} the seal holder params are not usable.");
+		info( "  - %s", $_ ) for @errors;
+		return $self->done(0);
+	}
+
+	# Find the OpenBAO nodes
+	my ( $out, $rc ) = read_json_from( $env->bosh->execute( 'vms', '--json' ) );
 	bail("Failed to get VM information from BOSH") unless $out;
 
-	my @ips = map { $_->{ips} } $out->{Tables}[0]{Rows}->@*;
+	my @ips = grep {$_} map { ref( $_->{ips} ) eq 'ARRAY' ? $_->{ips}[0] : $_->{ips} } @{ $out->{Tables}[0]{Rows} || [] };
 	bail("No OpenBAO VMs found in deployment") unless @ips;
 
-	foreach my $ip (@ips) {
+	# Every node that answers must still be uninitialized. Initializing one
+	# node of a cluster whose peers are initialized would start a second
+	# cluster, and its shares would replace the shares of the first.
+	my ( $ip, @initialized );
+	for my $node (@ips) {
+		my $state = $self->_node_initialized($node);
+		next unless defined $state;
+		if ($state) { push @initialized, $node }
+		else        { $ip //= $node }
+	}
+	if (@initialized) {
+		info( "#R{Refusing to initialize OpenBAO:} node(s) %s already report themselves initialized.", join( ', ', @initialized ) );
+		info( "To open an existing cluster, run #G{genesis %s do unseal} instead.", $env->name );
+		return $self->done(0);
+	}
+	bail("Could not find any reachable OpenBAO nodes to initialize.") unless $ip;
 
-		# Test connectivity to the OpenBAO node
-		my $curl_opts = $ENV{CURLOPTS} // '';
-		my $timeout   = $ENV{TIMEOUT}  // 3;
-		my ( $curl_out, $curl_rc ) =
-		  run( { stderr => 0 }, "curl -Lsk $curl_opts -m$timeout https://$ip" );
+	# Before any share exists, prove that the deploying vault can keep it.
+	my $dest = $env->secrets_base() . 'vault/seal/keys';
+	my $provider = $self->_deploying_vault_ready($dest) or return $self->done(0);
 
-		if ( $curl_rc == 0 ) {
-			info("Attempting to #Y{initialize} OpenBAO via node $ip");
-
-			# Target the OpenBAO node
-			my ( $target_out, $target_rc ) =
-			  run( { stderr => 1 }, 'safe', 'target', '--no-strongbox', "https://$ip", '-k', $env->name );
-
-			if ( $target_rc != 0 ) {
-				info("#R{Failed to target OpenBAO at $ip}, trying next node...");
-				next;
-			}
-
-			# Initialize the OpenBAO cluster and capture output
-			info("Initializing OpenBAO cluster...");
-			my ( $init_out, $init_rc ) = run( { stderr => 1 }, 'safe', '-T', $env->name, 'init' );
-
-			if ( $init_rc == 0 ) {
-
-				# Check if safe init already stored the keys
-				my $safe_stored_keys = 0;
-				if ( $init_out =~ /safe has written the unseal keys at ([^\s]+)/ ) {
-					my $stored_path = $1;
-					info("#G{Note:} safe has already stored seal keys at $stored_path");
-
-					# Verify they're accessible
-					my ( $check_out, $check_rc ) = run( { stderr => 0 }, 'safe', '-T', $env->name, 'get', $stored_path );
-					if ( $check_rc == 0 ) {
-						$safe_stored_keys = 1;
-						info("#G{Verified:} Seal keys are accessible in OpenBAO");
-					}
-				}
-
-				# Only try to store seal keys if safe didn't already do it
-				if ( !$safe_stored_keys ) {
-					# Parse and store seal keys
-					if ( $self->_store_seal_keys( $init_out, $env->name, "https://$ip" ) ) {
-						info("#G{OpenBAO initialized successfully!}");
-						info("Seal keys have been stored in OpenBAO for automatic unsealing.");
-					}
-					else {
-						info("#Y{WARNING:} OpenBAO initialized but seal keys could not be stored.");
-						info("You will need to manually unseal after redeployments.");
-					}
-				}
-				else {
-					info("#G{OpenBAO initialized successfully!}");
-					info("Seal keys have been automatically stored by safe for automatic unsealing.");
-
-					# safe already stored the primary copy, but the keys have not
-					# gone through _store_seal_keys() in this branch, so back
-					# them up to the deploying vault here too - same custody
-					# guarantee regardless of which path stored the primary copy.
-					my ( $seal_keys, undef ) = $self->_parse_seal_keys($init_out);
-					$self->_backup_seal_keys_to_provider( $seal_keys, "https://$ip" )
-					  if $seal_keys && @$seal_keys;
-				}
-
-				# Always print the initialization output for backup
-				info("");
-				info("#C{IMPORTANT: Save these credentials securely!}");
-				info( "#C{" . "=" x 60 . "}" );
-				print $init_out . "\n";
-				info( "#C{" . "=" x 60 . "}" );
-
-				return $self->done(1);
-			}
-			else {
-				info("#R{Failed to initialize OpenBAO:} $init_out");
-				return $self->done(0);
-			}
-		}
+	info("Attempting to #Y{initialize} OpenBAO via node $ip");
+	my ( undef, $target_rc ) =
+		run( { stderr => 0 }, 'safe', 'target', '--no-strongbox', "https://$ip", '-k', $env->name );
+	if ( $target_rc != 0 ) {
+		info("#R{Refusing to initialize OpenBAO:} could not point the safe target #C{%s} at $ip.", $env->name);
+		return $self->done(0);
 	}
 
-	bail("Could not find any reachable OpenBAO nodes to initialize.");
+	return $self->_init_default( $ip, $provider, $dest );
 }
 
-# _parse_seal_keys - Parse seal keys and root token out of safe init output {{{
-# Returns (\@seal_keys, $root_token) on success, or (undef, undef) if no seal
-# keys could be parsed. Shared by _store_seal_keys() and the "safe already
-# stored the keys" branch in perform(), so both paths can back the keys up to
-# the deploying vault via the same code.
-sub _parse_seal_keys {
-	my ( $self, $init_output ) = @_;
+# _node_initialized - ask one node whether it is initialized {{{
+# sys/init answers without a token. Returns 1 or 0, or undef when the node
+# does not answer or answers with something else.
+sub _node_initialized {
+	my ( $self, $ip ) = @_;
+	my $curl_opts = $ENV{CURLOPTS} // '';
+	my $timeout   = $ENV{TIMEOUT}  // 3;
 
-	unless ($init_output) {
-		info("#R{ERROR:} No output from OpenBAO initialization");
-		return ( undef, undef );
-	}
-
-	my @seal_keys;
-	my $root_token;
-
-	foreach my $line ( split /\n/, $init_output ) {
-
-		# Match seal key pattern: "Unseal Key #N: <key>"
-		if ( $line =~ /^Unseal Key #?\d+:\s*(.+)$/i || $line =~ /^Unseal Key:\s*(.+)$/i ) {
-			my $key = $1;
-			$key =~ s/^\s+|\s+$//g;
-
-			# Validate key format (should be base64 or hex)
-			if ( $key =~ /^[A-Fa-f0-9]+$/ || $key =~ /^[A-Za-z0-9+\/=]+$/ ) {
-				push @seal_keys, $key;
-			}
-			else {
-				info("#Y{WARNING:} Invalid seal key format detected, skipping: $key");
-			}
-		}
-
-		# Capture root token for validation
-		elsif ( $line =~ /^Initial Root Token:\s*(.+)$/i || $line =~ /^Root Token:\s*(.+)$/i ) {
-			$root_token = $1;
-			$root_token =~ s/^\s+|\s+$//g;
-		}
-	}
-
-	unless (@seal_keys) {
-		info("#R{ERROR:} No seal keys found in initialization output");
-		info( "Debug: First 500 chars of output: " . substr( $init_output, 0, 500 ) );
-		return ( undef, undef );
-	}
-
-	unless ($root_token) {
-		info("#R{ERROR:} No root token found in initialization output");
-		return ( undef, undef );
-	}
-
-	return ( \@seal_keys, $root_token );
+	my ( $out, $rc ) = run( { stderr => 0 }, "curl -sk $curl_opts -m$timeout https://$ip/v1/sys/init" );
+	return undef unless $rc == 0 && $out;
+	my $answer = eval { JSON::PP::decode_json($out) };
+	return undef unless ref($answer) eq 'HASH' && exists $answer->{initialized};
+	return $answer->{initialized} ? 1 : 0;
 }
-
 # }}}
 
-# _store_seal_keys - Parse and store seal keys from safe init output {{{
-sub _store_seal_keys {
-	my ( $self, $init_output, $target_name, $target_url ) = @_;
+# _deploying_vault_ready - prove the deploying vault can keep the shares {{{
+# It must resolve, report itself initialized, unsealed, and authenticated,
+# hold nothing at $dest yet, and accept a write under <secrets_base>vault/seal/.
+# An initialized vault that takes a write cannot be the uninitialized cluster
+# we are about to initialize, so this also proves the shares will live
+# outside it. Returns the provider, or undef after explaining the refusal.
+sub _deploying_vault_ready {
+	my ( $self, $dest ) = @_;
 
-	my ( $seal_keys_ref, $root_token ) = $self->_parse_seal_keys($init_output);
-	return 0 unless $seal_keys_ref;
-
-	my @seal_keys = @$seal_keys_ref;
-
-	info( "Found " . scalar(@seal_keys) . " seal keys to store" );
-
-	# Check if vault is sealed and unseal if necessary
-	my ( $status_out, $status_rc ) = run( { stderr => 0 }, 'safe', '-T', $target_name, 'status' );
-
-	my $sealed = ( $status_out =~ /sealed:\s*true/i || $status_rc != 0 );
-
-	if ($sealed) {
-		info("OpenBAO is sealed, unsealing to enable storage...");
-
-		# Unseal with minimum required keys (usually 3 out of 5)
-		my $keys_to_use    = ( @seal_keys >= 3 ) ? 3 : scalar(@seal_keys);
-		my $unseal_success = 0;
-
-		for ( my $i = 0 ; $i < $keys_to_use ; $i++ ) {
-			info( "  Unsealing with key " . ( $i + 1 ) . " of $keys_to_use..." );
-			my ( $unseal_out, $unseal_rc ) =
-			  run( { stderr => 1 }, "echo '$seal_keys[$i]' | safe -T $target_name unseal" );
-			if ( $unseal_rc == 0 ) {
-				$unseal_success++;
-			}
-			else {
-				info( "#R{ERROR:} Failed to unseal with key " . ( $i + 1 ) . ": $unseal_out" );
-			}
-		}
-
-		if ( $unseal_success < $keys_to_use ) {
-			info(
-"#R{ERROR:} Failed to unseal (only $unseal_success of $keys_to_use keys worked)"
-			);
-			return 0;
-		}
-
-		# Wait a moment for OpenBAO to fully initialize
-		sleep(2);
-
-		# Verify vault is now unsealed
-		( $status_out, $status_rc ) = run( { stderr => 0 }, 'safe', '-T', $target_name, 'status' );
-
-		if ( $status_out =~ /sealed:\s*true/i ) {
-			info("#R{ERROR:} OpenBAO is still sealed after unseal attempts");
-			return 0;
-		}
-
-		info("#G{OpenBAO successfully unsealed}");
+	my $provider = eval { $self->vault };
+	unless ($provider) {
+		my $err = _one_line( $@ || 'none is configured for this environment' );
+		return $self->_refuse("no deploying vault answers for this environment ($err).");
 	}
+	my $url = eval { $provider->url } // 'the deploying vault';
 
-	# Authenticate with the root token to store the keys
-	info("Authenticating with root token...");
-	my ( $auth_out, $auth_rc ) =
-	  run( { stderr => 1 }, "echo '$root_token' | safe -T $target_name auth token" );
+	my $status = eval { $provider->status };
+	$status = 'unreachable - ' . _one_line($@) unless defined $status;
+	return $self->_refuse("the deploying vault at #M{$url} is not ready ($status).")
+		unless $status eq 'ok';
 
-	if ( $auth_rc != 0 ) {
-		info("#R{ERROR:} Failed to authenticate with root token: $auth_out");
+	my $exists = eval { $provider->has($dest) };
+	return $self->_refuse("could not check #C{$dest} in the deploying vault at #M{$url}.") if $@;
+	return $self->_refuse(
+		"the deploying vault at #M{$url} already holds #C{$dest}. Those may be the only shares of a cluster that "
+		. "still exists, so init will not replace them. If that cluster is gone for good, move the old copy aside first."
+	) if $exists;
 
-		# Try alternate auth method
-		( $auth_out, $auth_rc ) =
-		  run( { stderr => 1 }, 'safe', '-T', $target_name, 'auth', 'token', $root_token );
+	my $probe = $self->env->secrets_base() . 'vault/seal/init-preflight';
+	my $wrote = eval {
+		$provider->set_path( $probe, { checked_at => strftime( '%Y-%m-%dT%H:%M:%SZ', gmtime ), checked_by => 'openbao init' } );
+		1;
+	};
+	return $self->_refuse("the deploying vault at #M{$url} did not accept a test write at #C{$probe}.")
+		unless $wrote;
 
-		if ( $auth_rc != 0 ) {
-			info("#R{ERROR:} Failed to authenticate with alternate method: $auth_out");
-			return 0;
-		}
-	}
-
-	info("#G{Successfully authenticated with root token}");
-
-	# Store each seal key
-	my $stored_count = 0;
-	my @failed_keys;
-
-	# Path "secret/vault/seal/keys" is a safe CLI convention for seal key storage.
-	# Do not rename — safe automatic unseal depends on this path.
-	for ( my $i = 0 ; $i < @seal_keys ; $i++ ) {
-		my $key_num  = $i + 1;
-		my $key_path = "secret/vault/seal/keys:key$key_num";
-
-		my ( $store_out, $store_rc ) = run( { stderr => 1 },
-			'safe', '-T', $target_name, 'set', $key_path, "value=$seal_keys[$i]" );
-
-		my $success = 0;
-
-		if ($ENV{DEBUG}) {
-			info("  Debug: store_rc=$store_rc");
-			info("  Debug: store_out='$store_out'");
-		}
-
-		if ( $store_rc == 0 ) {
-			$success = 1;
-		}
-		elsif ( !$store_out || $store_out eq '' ) {
-			my ( $verify_out, $verify_rc ) = run( { stderr => 0 }, 'safe', '-T', $target_name, 'get', "${key_path}:value" );
-			if ( $verify_rc == 0 && $verify_out ) {
-				$verify_out =~ s/^\s+|\s+$//g;
-				if ( $verify_out eq $seal_keys[$i] ) {
-					$success = 1;
-				}
-			}
-		}
-		elsif ( $store_out =~ /(wrote|updated|created|success|stored)/i ) {
-			$success = 1;
-		}
-
-		if ( $success ) {
-			$stored_count++;
-			info("  #G{+} Stored seal key $key_num");
-		}
-		else {
-			push @failed_keys, $key_num;
-			my $err_msg = $store_out || "No output from safe set command";
-			$err_msg =~ s/\n/ /g;
-			info("  #R{x} Failed to store seal key $key_num: $err_msg");
-
-			my ( $verify_out, $verify_rc ) = run( { stderr => 0 }, 'safe', '-T', $target_name, 'get', "${key_path}:value" );
-			if ( $verify_rc == 0 && $verify_out ) {
-				$verify_out =~ s/^\s+|\s+$//g;
-				if ( $verify_out eq $seal_keys[$i] ) {
-					info("  #Y{Note:} Key $key_num appears to be stored despite error message");
-					$stored_count++;
-					pop @failed_keys;
-				}
-			}
-		}
-	}
-
-	# Try to verify the stored keys
-	if ( $stored_count > 0 ) {
-		my ( $check_out, $check_rc ) =
-		  run( { stderr => 0 }, 'safe', '-T', $target_name, 'get', 'secret/vault/seal/keys' );
-
-		if ( $check_rc == 0 ) {
-			info("#G{Verified:} Seal keys are accessible in OpenBAO");
-		}
-	}
-
-	# Verify storage was successful
-	my $result;
-	if ( $stored_count == @seal_keys ) {
-		info("#G{Successfully stored all $stored_count seal keys}");
-
-		# Store a marker to indicate the vault has been initialized
-		run(
-			{ stderr => 0 },
-			'safe', '-T', $target_name, 'set',
-			'secret/vault/seal/initialized',
-			"at=" . localtime(),
-			"keys=$stored_count"
-		);
-
-		$result = 1;
-	}
-	elsif ( $stored_count > 0 ) {
-		info(
-			"#Y{WARNING:} Only stored $stored_count out of " . scalar(@seal_keys) . " seal keys" );
-		info( "#Y{Failed keys:} " . join( ", ", @failed_keys ) ) if @failed_keys;
-
-		# Return success if we stored at least 3 keys (minimum needed to unseal)
-		$result = ( $stored_count >= 3 ) ? 1 : 0;
-	}
-	else {
-		info("#R{ERROR:} Failed to store any seal keys");
-		$result = 0;
-	}
-
-	# Belt-and-suspenders: also back the seal keys up to the deploying
-	# vault, so they remain recoverable even if this freshly-initialized
-	# target cluster is later lost or rebuilt before an out-of-band backup
-	# runs. Best-effort only - never fails init (see
-	# _backup_seal_keys_to_provider).
-	$self->_backup_seal_keys_to_provider( \@seal_keys, $target_url ) if $result;
-
-	return $result;
+	return $provider;
 }
-
 # }}}
 
-# _backup_seal_keys_to_provider - copy seal keys into the deploying vault {{{
-# The primary copy above lives in the freshly-initialized target OpenBAO
-# cluster itself (addressed via the ad-hoc `safe -T $target_name` alias) -
-# that is circular custody: once that target cluster seals (e.g. after a
-# restart before auto-unseal is wired up, or if the VM is rebuilt), the keys
-# needed to unseal it are unreachable. This writes a second copy into the
-# Genesis "deploying" vault for this environment - the same secrets provider
-# Genesis itself targets to store this env's manifest params (available
-# inside a hook via $self->vault, per Genesis::Hook::Addon), under this
-# env's own secrets_base path, mirroring how the rest of this kit paths env
-# secrets.
-#
-# This is a best-effort backup: it must never fail hook init, since the
-# keys are already durably stored in the target cluster and printed to the
-# console above.
-sub _backup_seal_keys_to_provider {
-	my ( $self, $seal_keys, $target_url ) = @_;
+# _init_default - safe init, with the shares kept in the deploying vault {{{
+sub _init_default {
+	my ( $self, $ip, $provider, $dest ) = @_;
+	my $name = $self->env->name;
 
-	return 0 unless $seal_keys && @$seal_keys;
+	# --no-persist keeps safe from writing the shares into the new cluster,
+	# and --json gives the kit a result to parse rather than text to scrape.
+	# safe prints the result before it unseals and mounts, so a non-zero
+	# exit can still carry shares that must not be lost.
+	info("Initializing OpenBAO cluster...");
+	my ( $out, $rc, $err ) = run( {%SECRET_RUN}, 'safe', '-T', $name, 'init', '--no-persist', '--json' );
 
-	my $provider;
-	eval { $provider = $self->vault; };
-	if ( $@ || !$provider ) {
-		my $err = $@ || 'no deploying vault is configured for this environment';
-		$err =~ s/\n/ /g;
-		info("#Y{WARNING:} Could not resolve the deploying vault to back up seal keys: $err");
-		info("#Y{WARNING:} Seal keys remain available only in the target cluster and the console output above.");
+	my $result = _json_object($out);
+	my $listed = ref($result) eq 'HASH' && ref( $result->{seal_keys} ) eq 'ARRAY' ? $result->{seal_keys} : [];
+	my @shares = grep { defined($_) && !ref($_) && /\A[A-Za-z0-9+\/=]+\z/ } @$listed;
+	unless ( @shares && @shares == @$listed ) {
+		info( "#R{x} safe init exited %d without a result the kit can read.", $rc // -1 );
+		info("  Its output is withheld, because it may hold a share or the root token.");
+		info( "  Check the cluster with #G{safe -T %s status} before trying again.", $name );
+		return $self->done(0);
+	}
+	my $root = ref($result) eq 'HASH' ? $result->{root_token} : undef;
+
+	unless ( $self->_store_shares( $provider, $dest, \@shares ) ) {
+		$self->_print_shares_once( \@shares );
+		return $self->done(0);
+	}
+
+	info(
+		"#G{+} Stored %d unseal share(s) in the deploying vault at #M{%s} (#C{%s}), and none in the new cluster.",
+		scalar(@shares), $provider->url // '', $dest
+	);
+	info( "  The root token is saved in the safe target #C{%s}.", $name );
+
+	# post-deploy hands these to the unseal addon, so every node is opened
+	# without reading anything back from the cluster.
+	$self->{seal_keys} = \@shares;
+
+	if ( $rc != 0 ) {
+		info( "#Y{!} safe init exited %d after the cluster was initialized and its shares were stored.", $rc );
+		my $said = _one_line( _scrub( $err // '', @shares, $root ) );
+		info( "  safe said: %s", $said ) if length $said;
+		info( "  Finish opening the cluster with #G{genesis %s do unseal}.", $name );
+		return $self->done(0);
+	}
+
+	info("#G{OpenBAO initialized successfully!}");
+	return $self->done(1);
+}
+# }}}
+
+# _store_shares - write shares to the deploying vault and check them {{{
+# Each share goes to safe on stdin, never in argv. The whole set is then
+# read back and compared by SHA-256 digest. Returns 1 only when every share
+# reads back unchanged.
+sub _store_shares {
+	my ( $self, $provider, $path, $shares, $prefix ) = @_;
+	$prefix //= 'key';
+	my $url = $provider->url // 'the deploying vault';
+
+	for my $i ( 0 .. $#$shares ) {
+		my $key = $prefix . ( $i + 1 );
+		my ( undef, $rc ) = eval {
+			$provider->query( { %SECRET_RUN, stdin => $shares->[$i] }, 'set', $path, "$key\@-" );
+		};
+		if ( $@ || !defined($rc) || $rc != 0 ) {
+			info( "#R{x} Could not write #C{%s:%s} to the deploying vault at #M{%s}.", $path, $key, $url );
+			return 0;
+		}
+	}
+
+	my $back = eval { $provider->get($path) };
+	for my $i ( 0 .. $#$shares ) {
+		my $key   = $prefix . ( $i + 1 );
+		my $value = ref($back) eq 'HASH' ? $back->{$key} : undef;
+		next if defined($value) && !ref($value) && sha256_hex($value) eq sha256_hex( $shares->[$i] );
+		info( "#R{x} #C{%s:%s} did not read back unchanged from the deploying vault at #M{%s}.", $path, $key, $url );
 		return 0;
 	}
-
-	# Guard: if the deploying provider and the freshly-initialized target
-	# cluster are the same endpoint (e.g. this hook is re-run post-migration
-	# once the target cluster has become the environment's own deploying
-	# vault), a second write would be circular/redundant - skip it.
-	my $provider_url = $provider->url // '';
-	( my $norm_provider_url = lc($provider_url) ) =~ s{/+$}{};
-	( my $norm_target_url   = lc( $target_url // '' ) ) =~ s{/+$}{};
-
-	if ( $norm_provider_url ne '' && $norm_provider_url eq $norm_target_url ) {
-		info("#Y{Note:} Deploying vault and target cluster are the same endpoint ($provider_url) - skipping backup seal-key copy.");
-		return 0;
-	}
-
-	# Path "secret/vault/seal/keys" is a safe CLI convention for seal key
-	# storage, not a product name - it matches the primary copy's path (see
-	# _store_seal_keys above) so a single verification grep covers both.
-	my $backup_path = $self->env->secrets_base() . 'vault/seal/keys';
-
-	my %data;
-	for ( my $i = 0 ; $i < @$seal_keys ; $i++ ) {
-		$data{ 'key' . ( $i + 1 ) } = $seal_keys->[$i];
-	}
-
-	eval { $provider->set_path( $backup_path, \%data ); };
-	if ($@) {
-		my $err = $@;
-		$err =~ s/\n/ /g;
-		info("#Y{WARNING:} Failed to back up seal keys to the deploying vault at #M{$provider_url}: $err");
-		info("#Y{WARNING:} Seal keys remain available only in the target cluster and the console output above.");
-		return 0;
-	}
-
-	info( "#G{Backed up} " . scalar(@$seal_keys) . " seal key(s) to the deploying vault at #M{$provider_url} (#C{$backup_path})" );
 	return 1;
 }
-
 # }}}
+
+# _print_shares_once - the last copy, when the deploying vault failed {{{
+# Prints the shares once, straight to the terminal and never to a log, and
+# never prints the root token, which safe keeps in its target.
+sub _print_shares_once {
+	my ( $self, $shares, $label ) = @_;
+	$label //= 'Unseal Key';
+	info("");
+	info("#R{The deploying vault did not keep the unseal shares.} They are printed below, once, and this is");
+	info("#R{the only copy.} Store them outside this cluster now, then write them to the deploying vault.");
+	info( "#C{%s}", "=" x 60 );
+	print "$label " . ( $_ + 1 ) . ": $shares->[$_]\n" for 0 .. $#$shares;
+	info( "#C{%s}", "=" x 60 );
+}
+# }}}
+
+# _refuse - explain why init will not start {{{
+sub _refuse {
+	my ( $self, $why ) = @_;
+	info("#R{Refusing to initialize OpenBAO:} $why");
+	info("  No share has been made yet, so nothing is lost. Fix that and run init again.");
+	return undef;
+}
+# }}}
+
+# _json_object - the JSON object in a command's output, or undef {{{
+sub _json_object {
+	my ($out) = @_;
+	return undef unless defined($out) && $out =~ /(\{.*\})/s;
+	my $data = eval { JSON::PP::decode_json($1) };
+	return ref($data) eq 'HASH' ? $data : undef;
+}
+# }}}
+
+# _scrub - remove every given secret from a piece of text {{{
+sub _scrub {
+	my ( $text, @secrets ) = @_;
+	for my $secret ( grep { defined && length } @secrets ) {
+		$text =~ s/\Q$secret\E/<redacted>/g;
+	}
+	return $text;
+}
+# }}}
+
+sub _one_line { my $t = shift // ''; $t =~ s/\s+/ /g; $t =~ s/^ | $//g; return $t }
 
 1;
 
