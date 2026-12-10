@@ -15,7 +15,7 @@ workflows (init, seal, unseal, target, auth) work unchanged.
 
 ## Version Compatibility
 
-This kit requires Genesis 3.2.0 or higher. It is currently at version 1.2.0.
+This kit requires Genesis 3.2.0 or higher. This is the development build of version 1.3.0, and the last release is 1.2.0.
 
 Two later Genesis commits matter to this kit, and no tagged Genesis release carries both of them yet, so the 3.2.0 check cannot prove they are there. The first is 3881533f, which makes Genesis unseal every node of a self-hosted vault cluster after a deploy, before it writes exodus data. The 3.2.0 build on our bastions, 26377daa54, already carries it. Older builds, such as the release candidate tags, run one `safe unseal` instead, which may reach only one node. When this OpenBAO is the vault Genesis deploys it from, pre-deploy leaves the unseal to Genesis only when the running Genesis carries 3881533f, and it checks for the method that commit added. On an older Genesis it refuses to deploy an initialized cluster, and `OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes` overrides that refusal. The second is 314a44d0, which lets `run()` keep a command's output out of the trace. The kit asks for that and also sets `redact_output` and `redact_stderr`, but the builds do not honor the same options. Genesis 3.2.0 honors `redact_output` only, and it writes a command's stderr to the trace whatever the options say. Later builds without 314a44d0 honor both options. A build with 314a44d0 honors neither, and it keeps both streams out of the trace when a run asks for `redact`. The kit therefore passes shares only on stdout and stdin, never on stderr, so no share reaches the trace on any of these builds. The version check moves to the first release that carries both commits.
 
