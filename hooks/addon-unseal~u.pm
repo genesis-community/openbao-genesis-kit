@@ -185,26 +185,77 @@ sub _node_sealed {
 
 # _submit_keys_to_node - unseal a single node directly via its own API {{{
 # Submits stored keys one at a time to this node's sys/unseal endpoint until
-# it reports unsealed or the key list is exhausted. Returns 1/0.
+# it reports unsealed or the key list is exhausted. A key that completes the
+# threshold on a node joining Raft does not unseal it at once: the node
+# answers sealed with its progress back at 0 and unseals on its own seconds
+# later. Another key would start a new round, so the addon stops there and
+# waits for the node, within OPENBAO_UNSEAL_WAIT. Returns 1/0.
 sub _submit_keys_to_node {
 	my ($self, $ip, $keys) = @_;
 
 	for my $key (@$keys) {
-		my $sealed = $self->_submit_unseal_key($ip, $key);
-		return 1 if defined($sealed) && !$sealed;
+		my $status = $self->_unseal_request($ip, $key);
+		next unless $status;
+		return 1 unless $status->{sealed};
+		return $self->_await_unsealed($ip) if _round_completed($status);
 	}
 
 	my $final = $self->_node_sealed($ip);
 	return defined($final) && !$final ? 1 : 0;
 }
+# }}}
 
-# _submit_unseal_key - POST a single unseal key to one node {{{
+# _round_completed - whether an unseal answer says a key finished a round {{{
+# A node answers each key it takes with its progress toward the threshold,
+# so an answer that is still sealed with the progress back at 0 means the
+# key completed the threshold and the node is unsealing on its own, as a
+# node joining Raft does. An answer without a progress says nothing.
+sub _round_completed {
+	my ($status) = @_;
+	return ref($status) eq 'HASH' && $status->{sealed}
+		&& defined($status->{progress}) && $status->{progress} == 0 ? 1 : 0;
+}
+# }}}
+
+# _await_unsealed - wait for a node that is finishing its unseal {{{
+# Polls the node's seal status every 3 seconds, for up to
+# OPENBAO_UNSEAL_WAIT seconds (default 30). Returns 1 once it is unsealed.
+sub _await_unsealed {
+	my ($self, $ip) = @_;
+	my $limit    = $ENV{OPENBAO_UNSEAL_WAIT} // 30;
+	my $interval = 3;
+	my $waited   = 0;
+	while (1) {
+		my $sealed = $self->_node_sealed($ip);
+		return 1 if defined($sealed) && !$sealed;
+		last if $waited >= $limit;
+		my $step = $limit - $waited < $interval ? $limit - $waited : $interval;
+		$self->_pause($step);
+		$waited += $step;
+	}
+	info("  #Y{!} the node at $ip took its keys but was still sealed after $limit seconds");
+	return 0;
+}
+# }}}
+
+# _submit_unseal_key - PUT a single unseal key to one node {{{
+# Returns the node's resulting sealed state (1/0), or undef if the request
+# failed. See _unseal_request.
+sub _submit_unseal_key {
+	my ($self, $ip, $key) = @_;
+	my $status = $self->_unseal_request($ip, $key);
+	return undef unless $status;
+	return $status->{sealed} ? 1 : 0;
+}
+# }}}
+
+# _unseal_request - PUT a single unseal key to one node, and return its answer {{{
 # SECURITY: the key value is written to curl's STDIN as a JSON body
 # (`--data-binary @-`) and never appears as a CLI argument, so it cannot show
 # up in argv, process listings, or Genesis's command trace log, and it is
-# never written to disk. Returns the node's resulting sealed state (1/0), or
-# undef if the request failed.
-sub _submit_unseal_key {
+# never written to disk. Returns the node's answer, which holds its seal
+# state and progress and no key, or undef if the request failed.
+sub _unseal_request {
 	my ($self, $ip, $key) = @_;
 
 	my $curl_opts = $ENV{CURLOPTS} // '';
@@ -221,16 +272,17 @@ sub _submit_unseal_key {
 	my $status = eval { JSON::PP::decode_json($out) };
 	return undef unless ref($status) eq 'HASH' && exists $status->{sealed};
 
-	return $status->{sealed} ? 1 : 0;
+	return $status;
 }
-# }}}
 # }}}
 
 # _manual_unseal_node - prompt for keys and unseal one node interactively {{{
 # Reads each key with terminal echo off and submits it straight to the node's
 # own sys/unseal endpoint. It never touches the env's safe target, because
 # repointing that alias at a sealed peer breaks every later safe call and
-# strands the operator without auth. Returns 1 when the node ends up unsealed.
+# strands the operator without auth. A key that completes the threshold on a
+# node joining Raft ends the prompts, and the addon waits for the node as
+# _submit_keys_to_node does. Returns 1 when the node ends up unsealed.
 sub _manual_unseal_node {
 	my ($self, $env, $ip) = @_;
 	my $status = $self->_seal_status($ip);
@@ -245,12 +297,13 @@ sub _manual_unseal_node {
 		my $key = prompt_for_password("  Key: ");
 		last if !defined($key) || $key eq '';
 		$attempts++;
-		my $sealed = $self->_submit_unseal_key($ip, $key);
-		if (!defined $sealed) {
+		my $answer = $self->_unseal_request($ip, $key);
+		if (!$answer) {
 			info("  #Y{!} node at $ip rejected that key or did not answer");
 			next;
 		}
-		return 1 unless $sealed;
+		return 1 unless $answer->{sealed};
+		return $self->_await_unsealed($ip) if _round_completed($answer);
 	}
 	my $final = $self->_node_sealed($ip);
 	return defined($final) && !$final ? 1 : 0;

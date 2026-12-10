@@ -27,6 +27,8 @@ require "$FindBin::Bin/../hooks/addon-unseal~u.pm";
 # perform() waits for an active node after unsealing; keep that wait from
 # polling in suites that do not stub sys/health.
 $ENV{OPENBAO_ACTIVE_WAIT} = 0;
+$ENV{OPENBAO_UNSEAL_WAIT} = 0;
+$ENV{OPENBAO_JOIN_WAIT}   = 0;
 
 # --- minimal mocks -----------------------------------------------------------
 
@@ -129,6 +131,74 @@ sub install_run {
 		return $responder->( $cmd, $opts, @args );
 	};
 	return \@calls;
+}
+
+# raft_cluster - a Raft cluster behind a run() stub
+#   nodes   { ip => { t, sealed, joined, join_polls, finish_polls, leader } }
+# A node that has not joined answers seal-status with initialized false and
+# t 0, as an OpenBAO follower does before its retry_join reaches the leader.
+# It joins once some node is unsealed and it has answered join_polls more
+# seal-status calls.  Each accepted key raises its progress.  A key that
+# reaches the threshold of a leader unseals it at once, and one that
+# reaches the threshold of a node that joined late answers sealed with the
+# progress back at 0, as a Raft join does, and the node unseals after it
+# has answered finish_polls more seal-status calls.  A key submitted after
+# that starts a new round.  Returns the cluster state and the run() calls.
+sub raft_cluster {
+	my (%nodes) = @_;
+	for my $n ( values %nodes ) {
+		$n->{t} //= 3;
+		$n->{sealed} //= 1;
+		$n->{joined} //= 1;
+		$n->{progress} = 0;
+		$n->{submitted} = 0;
+	}
+	my $calls = install_run( sub {
+		my ( $cmd, $opts ) = @_;
+		if ( $cmd =~ m{https://([\d.]+)/v1/sys/seal-status} ) {
+			my $n = $nodes{$1} or return ( '', 7 );
+			if ( !$n->{joined} && grep { !$_->{sealed} } values %nodes ) {
+				$n->{joined} = 1 if ( $n->{join_polls} // 0 ) <= 0;
+				$n->{join_polls}--;
+			}
+			if ( $n->{finishing} ) {
+				$n->{sealed} = 0 if ( $n->{finish_polls} // 0 ) <= 0;
+				$n->{finish_polls}--;
+			}
+			return ( JSON::PP::encode_json( {
+				initialized => $n->{joined} ? JSON::PP::true : JSON::PP::false,
+				sealed      => $n->{sealed} ? JSON::PP::true : JSON::PP::false,
+				t           => $n->{joined} ? $n->{t} : 0,
+				progress    => $n->{progress},
+			} ), 0 );
+		}
+		if ( $cmd =~ m{https://([\d.]+)/v1/sys/unseal} ) {
+			my $n = $nodes{$1} or return ( '', 7 );
+			$n->{submitted}++;
+			return ( '{"errors":["Vault is not initialized"]}', 0 ) unless $n->{joined};
+			$n->{progress}++;
+			if ( $n->{progress} >= $n->{t} ) {
+				$n->{progress} = 0;
+				if ( $n->{leader} ) { $n->{sealed} = 0 } else { $n->{finishing} = 1 }
+			}
+			return ( JSON::PP::encode_json( {
+				sealed   => $n->{sealed} ? JSON::PP::true : JSON::PP::false,
+				t        => $n->{t},
+				progress => $n->{progress},
+			} ), 0 );
+		}
+		return ( '', 0 );
+	} );
+	return ( \%nodes, $calls );
+}
+
+# stub_pause - count the seconds the addon would sleep, without sleeping
+sub stub_pause {
+	my $slept = 0;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	*Genesis::Hook::Addon::Openbao::Unseal::_pause = sub { $slept += $_[1] };
+	return \$slept;
 }
 
 # --- _short_ip ----------------------------------------------------------------
@@ -266,10 +336,10 @@ subtest '_submit_keys_to_node stops once the node reports unsealed' => sub {
 	my $submit_calls = 0;
 	no strict 'refs';
 	no warnings 'redefine', 'once';
-	local *Genesis::Hook::Addon::Openbao::Unseal::_submit_unseal_key = sub {
+	local *Genesis::Hook::Addon::Openbao::Unseal::_unseal_request = sub {
 		my ( $self, $ip, $key ) = @_;
 		$submit_calls++;
-		return $submit_calls >= 3 ? 0 : 1;    # sealed until the 3rd key
+		return { sealed => $submit_calls >= 3 ? 0 : 1 };    # sealed until the 3rd key
 	};
 
 	my $keys = [ 'key-one', 'key-two', 'key-three', 'key-four', 'key-five' ];
@@ -290,9 +360,66 @@ subtest '_submit_keys_to_node reports failure when keys are exhausted' => sub {
 
 	no strict 'refs';
 	no warnings 'redefine', 'once';
-	local *Genesis::Hook::Addon::Openbao::Unseal::_submit_unseal_key = sub { return 1 };    # always still sealed
+	local *Genesis::Hook::Addon::Openbao::Unseal::_unseal_request = sub { return { sealed => 1 } };    # always still sealed
 
 	is( $self->_submit_keys_to_node( '10.0.20.5', [ 'k1', 'k2' ] ), 0, 'reports failure' );
+};
+
+subtest '_submit_keys_to_node waits for a joining node that is finishing its unseal' => sub {
+	local $ENV{OPENBAO_UNSEAL_WAIT} = 30;
+	my $slept = stub_pause();
+	my ($nodes) = raft_cluster(
+		'10.0.20.5' => { sealed => 0, leader => 1 },
+		'10.0.24.5' => { finish_polls => 4 },
+	);
+	my $self = build_self();
+
+	is( $self->_submit_keys_to_node( '10.0.24.5', [ 'k1', 'k2', 'k3', 'k4', 'k5' ] ), 1, 'reports the node unsealed' );
+	is( $nodes->{'10.0.24.5'}{submitted}, 3, 'stops at the key that completes the round' );
+	is( $nodes->{'10.0.24.5'}{progress},  0, 'starts no new round' );
+	ok( $$slept > 0 && $$slept <= 30, 'waits within the bound' );
+};
+
+subtest '_submit_keys_to_node gives up on a finishing node after the bound' => sub {
+	local $ENV{OPENBAO_UNSEAL_WAIT} = 12;
+	my $slept = stub_pause();
+	raft_cluster(
+		'10.0.20.5' => { sealed => 0, leader => 1 },
+		'10.0.24.5' => { finish_polls => 1000 },
+	);
+	my $self = build_self();
+
+	is( $self->_submit_keys_to_node( '10.0.24.5', [ 'k1', 'k2', 'k3' ] ), 0, 'reports failure' );
+	is( $$slept, 12, 'waits no longer than OPENBAO_UNSEAL_WAIT' );
+};
+
+subtest '_submit_keys_to_node does not wait when the keys fall short' => sub {
+	local $ENV{OPENBAO_UNSEAL_WAIT} = 30;
+	my $slept = stub_pause();
+	raft_cluster( '10.0.20.5' => { t => 3, leader => 1 } );
+	my $self = build_self();
+
+	is( $self->_submit_keys_to_node( '10.0.20.5', [ 'k1', 'k2' ] ), 0, 'reports failure' );
+	is( $$slept, 0, 'never waits' );
+};
+
+subtest '_unseal_node reports a joining node unsealed, not failed' => sub {
+	local $ENV{OPENBAO_UNSEAL_WAIT} = 30;
+	stub_pause();
+	my @said;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
+	raft_cluster(
+		'10.0.20.5' => { sealed => 0, leader => 1 },
+		'10.0.24.5' => { finish_polls => 3 },
+	);
+	my $self = build_self();
+	$self->{allow_prompts} = 0;
+
+	my $r = $self->_unseal_node( { index => 1, ip => '10.0.24.5' }, [ 'k1', 'k2', 'k3' ] );
+	is( $r->{unsealed}, 1, 'reports it unsealed' );
+	ok( !( grep {/automatic unseal failed/} @said ), 'never says the automatic unseal failed' );
 };
 
 # --- _manual_unseal_node ---------------------------------------------------------
@@ -332,6 +459,24 @@ subtest '_manual_unseal_node reports failure when the node cannot be read' => su
 
 	is( $self->_manual_unseal_node( $self->env, '10.0.20.5' ), 0, 'reports failure' );
 	is( $asked, 0, 'never prompts' );
+};
+
+subtest '_manual_unseal_node stops prompting once a joining node is finishing' => sub {
+	local $ENV{OPENBAO_UNSEAL_WAIT} = 30;
+	stub_pause();
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	my $asked = 0;
+	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub { $asked++; "TYPEDKEY$asked" };
+	my ($nodes) = raft_cluster(
+		'10.0.20.5' => { sealed => 0, leader => 1 },
+		'10.0.24.5' => { finish_polls => 3 },
+	);
+	my $self = build_self();
+
+	is( $self->_manual_unseal_node( $self->env, '10.0.24.5' ), 1, 'reports the node unsealed' );
+	is( $asked, 3, 'asks for no key after the one that completes the round' );
+	is( $nodes->{'10.0.24.5'}{progress}, 0, 'starts no new round' );
 };
 
 # --- _unseal_node: per-node orchestration ----------------------------------------
