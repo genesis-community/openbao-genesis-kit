@@ -100,6 +100,30 @@ subtest 'a matching cluster_id is this cluster, even behind a load balancer' => 
 	is( is_cluster( MockEnv->new, 'https://vault.lb.example', nodes => \@NODES, health => $health ), 0, 'a different cluster_id is elsewhere' );
 };
 
+subtest 'a deploying vault with a cluster_id is not placed elsewhere while nodes are silent' => sub {
+	my %answer = ( 'https://vault.lb.example' => { cluster_id => 'cluster-a', initialized => 1, sealed => 0 } );
+	my $health = sub { $answer{ $_[0] } };
+	is( is_cluster( MockEnv->new, 'https://vault.lb.example', nodes => \@NODES, health => $health ), undef,
+		'no node answers, so the open vault may be this cluster behind a load balancer' );
+
+	$answer{'https://10.0.20.5'} = { initialized => 1, sealed => 1 };
+	$answer{'https://10.0.20.6'} = { initialized => 1, sealed => 1 };
+	is( is_cluster( MockEnv->new, 'https://vault.lb.example', nodes => \@NODES, health => $health ), undef,
+		'one node is silent and may be the open one behind it' );
+
+	$answer{'https://10.0.20.7'} = { initialized => 0, sealed => 1 };
+	is( is_cluster( MockEnv->new, 'https://vault.lb.example', nodes => \@NODES, health => $health ), 0,
+		'every node answers sealed or uninitialized, so none is the open vault' );
+
+	%answer = ( 'https://vault.lb.example' => { cluster_id => 'cluster-a' }, 'https://10.0.20.6' => { cluster_id => 'cluster-b' } );
+	is( is_cluster( MockEnv->new, 'https://vault.lb.example', nodes => \@NODES, health => $health ), 0,
+		'one node with another cluster_id speaks for the whole cluster' );
+
+	%answer = ( 'https://10.0.20.5' => { initialized => 1, sealed => 0 } );
+	is( is_cluster( MockEnv->new, 'https://vault.lb.example', nodes => \@NODES, health => $health ), 0,
+		'a deploying vault with no cluster_id cannot be compared, so the addresses decide' );
+};
+
 subtest 'a deploying vault at another address is elsewhere' => sub {
 	is( is_cluster( MockEnv->new, 'https://10.99.0.10:8200', nodes => \@NODES ), 0, 'another IP' );
 	is( is_cluster( MockEnv->new, 'https://other.example', nodes => \@NODES ), 0, 'a name for another IP' );

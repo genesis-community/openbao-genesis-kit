@@ -245,7 +245,11 @@ package MockPreEnv {
 		return $self->{unseal_after} if $key eq 'genesis.unseal_vault_after_deploy' && exists $self->{unseal_after};
 		return $default;
 	}
-	sub exodus_lookup { my ( $self, $key, $default ) = @_; return $self->{exodus} // $default }
+	sub exodus_lookup {
+		my ( $self, $key, $default ) = @_;
+		die "could not read exodus\n" if $self->{exodus_dies};
+		return $self->{exodus} // $default;
+	}
 	sub manifest_lookup {
 		my ( $self, $key, $default ) = @_;
 		return $default unless $key eq 'instance_groups';
@@ -431,6 +435,7 @@ sub predeploy_cluster {
 		store  => MockStore->new( service => $service ),
 		domain => $o{domain},
 		exodus => $o{exodus},
+		exodus_dies => $o{exodus_dies},
 		( exists $o{unseal_after} ? ( unseal_after => $o{unseal_after} ) : () ),
 	);
 	my $self    = bless { env => $env }, 'Genesis::Hook::PreDeploy::Openbao';
@@ -551,6 +556,52 @@ subtest 'pre-deploy deploys a cluster_id match when the override is set' => sub 
 	is( $r->{rc}, 1, 'goes ahead' );
 	ok( !$r->{reads}, 'still reads nothing from this cluster' );
 	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY/, 'says why' );
+};
+
+# --- pre-deploy: a cluster that does not answer is not a fresh one ----------------
+
+my $DEPLOYED = { dns => 'openbao.bosh' };
+
+subtest 'pre-deploy refuses a deployed environment when no node answers' => sub {
+	my $r = predeploy_cluster( label => 'silent', exodus => $DEPLOYED, data => { key1 => 'A', key2 => 'B', key3 => 'C' } );
+	is( $r->{rc}, 0, 'refuses, because silence after a deploy is no sign of a fresh cluster' );
+	ok( !-e $r->{file}, 'writes no key file' );
+	like( $r->{text}, qr/Refusing to deploy/, 'says it refuses' );
+	like( $r->{text}, qr/no node of this cluster answered/, 'says why' );
+	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes/, 'names the override' );
+};
+
+subtest 'pre-deploy refuses a deployed environment when a silent node may be initialized' => sub {
+	my $r = predeploy_cluster( label => 'part-silent', exodus => $DEPLOYED, health => { '10.0.20.5' => $FRESH } );
+	is( $r->{rc}, 0, 'refuses' );
+	like( $r->{text}, qr/did not answer/, 'says a node did not answer' );
+};
+
+subtest 'pre-deploy counts an unreadable exodus record as a deployed environment' => sub {
+	is( predeploy_cluster( label => 'exodus-dies', exodus_dies => 1 )->{rc}, 0, 'refuses' );
+};
+
+subtest 'pre-deploy deploys a silent cluster when the override is set' => sub {
+	local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
+	is( predeploy_cluster( label => 'silent-override', exodus => $DEPLOYED )->{rc}, 1, 'goes ahead' );
+};
+
+subtest 'pre-deploy deploys a deployed environment whose nodes all answer uninitialized' => sub {
+	my $r = predeploy_cluster( label => 'all-fresh', exodus => $DEPLOYED,
+		health => { '10.0.20.5' => $FRESH, '10.0.20.6' => $FRESH, '10.0.20.7' => $FRESH } );
+	is( $r->{rc}, 1, 'goes ahead, because every node says there are no shares yet' );
+};
+
+subtest 'pre-deploy reads nothing through a load balancer to a cluster whose nodes are silent' => sub {
+	my %o = ( url => 'https://10.0.20.50', health => { '10.0.20.50' => $OPEN },
+		data => { key1 => 'INCLUSTER1', key2 => 'INCLUSTER2', key3 => 'INCLUSTER3' } );
+	my $r = predeploy_cluster( label => 'lb-silent', %o );
+	ok( !$r->{reads}, 'never reads a vault that may be this cluster' );
+	ok( !-e $r->{file}, 'hands on no keys' );
+
+	$r = predeploy_cluster( label => 'lb-silent-deployed', exodus => $DEPLOYED, %o );
+	is( $r->{rc}, 0, 'refuses once the environment has been deployed' );
+	ok( !$r->{reads}, 'still reads nothing' );
 };
 
 done_testing;

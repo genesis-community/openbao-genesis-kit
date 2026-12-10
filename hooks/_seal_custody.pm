@@ -224,8 +224,9 @@ sub _lookup_name {
 #
 # Returns 1 when the deploying vault is this cluster, 0 when it is somewhere
 # else, and undef when it cannot tell: the deploying vault's host does not
-# resolve, or nothing is known of this cluster's addresses.  Each caller
-# takes its own safe side on undef.
+# resolve, nothing is known of this cluster's addresses, or the deploying
+# vault reports a cluster_id while a node that could share it is silent.
+# Each caller takes its own safe side on undef.
 our $DEFAULT_DOMAIN = 'openbao.bosh';
 
 sub deploying_vault_is_cluster {
@@ -242,13 +243,27 @@ sub deploying_vault_is_cluster {
 	my %cluster_addr = map { ($_ => 1) } map { resolve_host($_) } (@nodes, $domain);
 	return 1 if grep { $cluster_addr{$_} } keys %vault_addr;
 
+	# Every node of a cluster reports the same cluster_id once it is open.
+	# One node that reports another id places the deploying vault elsewhere,
+	# and so does a cluster whose every node answers sealed or uninitialized,
+	# because none of them can be the open vault that reported an id. A node
+	# that is silent may be that open vault, behind a load balancer, so
+	# without an id from any node such a node leaves the answer unknown.
 	if (ref($o{health}) eq 'CODE' && @nodes) {
 		my $vault_id = _cluster_id($o{health}->(url_base($vault_url)));
 		if (defined $vault_id) {
+			my ($known, $unaccounted) = (0, 0);
 			for my $node (@nodes) {
-				my $id = _cluster_id($o{health}->(node_url($node)));
-				return 1 if defined($id) && $id eq $vault_id;
+				my $health = $o{health}->(node_url($node));
+				my $id = _cluster_id($health);
+				if (defined $id) {
+					return 1 if $id eq $vault_id;
+					$known++;
+				} elsif (!_closed($health)) {
+					$unaccounted++;
+				}
 			}
+			return undef if $unaccounted && !$known;
 		}
 	}
 
@@ -292,6 +307,16 @@ sub _true {
 	return 1;
 }
 # }}}
+# }}}
+
+# _closed - whether a sys/health answer says the node is sealed or uninitialized {{{
+sub _closed {
+	my ($health) = @_;
+	return 0 unless ref($health) eq 'HASH';
+	return 1 if exists($health->{sealed}) && _true($health->{sealed});
+	return 1 if exists($health->{initialized}) && !_true($health->{initialized});
+	return 0;
+}
 # }}}
 
 sub _cluster_id {

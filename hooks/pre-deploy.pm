@@ -43,10 +43,35 @@ sub perform {
 
 	my $base    = eval { $env->secrets_base() };
 	my $service = eval { $env->secrets_store->service };
+	my @ips     = $self->_node_ips;
 	my @health  = grep { defined }
-		map { $self->_health(Genesis::Hook::Openbao::SealCustody::node_url($_)) } $self->_node_ips;
+		map { $self->_health(Genesis::Hook::Openbao::SealCustody::node_url($_)) } @ips;
 	my $initialized = grep { _true($_->{initialized}) } @health;
 	my $unsealed    = grep { _true($_->{initialized}) && defined($_->{sealed}) && !_true($_->{sealed}) } @health;
+
+	# A cluster is fresh only when every node says it is uninitialized, or
+	# when this is the first deploy. After a deploy, a node that does not
+	# answer may be an initialized one the bastion cannot reach, so the
+	# cluster counts as unknown, and every refusal below treats unknown as
+	# initialized.
+	my $silent = scalar(@ips) - scalar(@health);
+	my $state  = $initialized ? 'initialized'
+		: (@ips && !$silent) ? 'fresh'
+		: $self->_deployed_before ? 'unknown'
+		: 'fresh';
+	my $unknown_why = !@ips
+		? 'this environment has been deployed before, and the kit found no node addresses in the '.
+		  'manifest, so it cannot tell whether the cluster is initialized'
+		: !@health
+		? 'this environment has been deployed before, and no node of this cluster answered sys/health, '.
+		  'so the kit cannot tell whether the cluster is initialized'
+		: "this environment has been deployed before, and $silent node(s) of this cluster did not answer ".
+		  'sys/health while none of the others is initialized, so the kit cannot tell whether the cluster is initialized';
+	my @unknown_advice = (
+		[ 'Check that the bastion reaches every node with %s, and deploy again once each one answers.',
+		  'genesis ' . $env->name . ' do status' ],
+		[ 'If the cluster\'s VMs are gone and this deploy creates them anew, nothing is left to keep.' ],
+	);
 
 	my $is_cluster = $service ? $self->_deploying_vault_is_cluster($service) : undef;
 
@@ -63,12 +88,13 @@ sub perform {
 			return $self->done(1);
 		}
 		info('[[  - >>the deploying vault is this OpenBAO, so the kit reads no unseal keys from it');
-		return $self->done(1) unless $initialized;
+		return $self->done(1) if $state eq 'fresh';
+		return $self->_refuse($unknown_why, @unknown_advice) if $state eq 'unknown';
 
 		my $setting = eval { $env->lookup('genesis.unseal_vault_after_deploy', undef) };
 		my $url     = (eval { $service->url }) // 'the deploying vault';
 		return $self->_refuse(
-			'the deploying vault is this OpenBAO, and Genesis will not unseal it after the deploy',
+			'this cluster is initialized, the deploying vault is this OpenBAO, and Genesis will not unseal it after the deploy',
 			(defined($setting) && !Genesis::Hook::Openbao::SealCustody::_true($setting))
 				? [ 'Genesis core unseals its own secrets vault after a deploy, but '.
 				    'genesis.unseal_vault_after_deploy is false for this environment.' ]
@@ -88,10 +114,13 @@ sub perform {
 			'[[  - #Yr{#@{!} warning} >>the kit cannot tell whether the deploying vault is this OpenBAO, '.
 			'so it reads no unseal keys from it'
 		);
-		return $self->done(1) unless $initialized;
+		return $self->done(1) if $state eq 'fresh';
+		return $self->_refuse($unknown_why, @unknown_advice) if $state eq 'unknown';
 		return $self->_refuse_without_outside_copy($base, $service, $unsealed,
 			'the kit cannot check the deploying vault for a copy outside the cluster');
 	}
+
+	return $self->_refuse($unknown_why, @unknown_advice) if $state eq 'unknown';
 
 	my $path = defined($base) ? $base . 'vault/seal/keys' : undef;
 	my $data = defined($path) ? eval { $service->get($path) } : undef;
@@ -115,10 +144,10 @@ sub perform {
 		return $self->done(1);
 	}
 
-	unless ($initialized) {
+	if ($state eq 'fresh') {
 		info(
-			'[[  - >>no unseal keys found in the deploying vault, and no node reports that it is '.
-			'initialized, so there are no shares to keep yet'
+			'[[  - >>no unseal keys found in the deploying vault, and the cluster is not initialized yet, '.
+			'so there are no shares to keep'
 		);
 		return $self->done(1);
 	}
@@ -129,8 +158,8 @@ sub perform {
 # }}}
 
 # _refuse - stop a deploy that would leave nobody able to unseal the cluster {{{
-# Takes the reason, which completes "this cluster is initialized and ...",
-# and the paragraphs of advice, each a format and its arguments. Returns
+# Takes the reason, which completes "Refusing to deploy, because ...", and
+# the paragraphs of advice, each a format and its arguments. Returns
 # done(0), unless the operator set OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY, in
 # which case it says so and returns done(1).
 sub _refuse {
@@ -138,7 +167,7 @@ sub _refuse {
 
 	if (($ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} // '') =~ /\A(?:1|y|yes|true)\z/i) {
 		info(
-			'[[  - #Yr{#@{!} warning} >>this cluster is initialized and %s, but '.
+			'[[  - #Yr{#@{!} warning} >>%s, but '.
 			'OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY is set, so the deploy goes ahead and '.
 			'the unseal keys must be entered by hand',
 			$why
@@ -146,7 +175,7 @@ sub _refuse {
 		return $self->done(1);
 	}
 
-	info('[[  - #R{#@{x} error} >>Refusing to deploy, because this cluster is initialized and %s.', $why);
+	info('[[  - #R{#@{x} error} >>Refusing to deploy, because %s.', $why);
 	info('[[    >>' . $_->[0], @{$_}[1 .. $#$_]) for @advice;
 	info(
 		'[[    >>To deploy without a usable copy outside the cluster, set %s and enter the keys by '.
@@ -161,6 +190,7 @@ sub _refuse {
 sub _refuse_without_outside_copy {
 	my ($self, $base, $service, $unsealed, $why) = @_;
 	my $env_name = $self->env->name;
+	$why = "this cluster is initialized and $why";
 
 	my $dest = defined($base) ? $base : "secret/$env_name/openbao/";
 	$dest =~ s{\A/+}{};
@@ -201,6 +231,19 @@ sub _deploying_vault_is_cluster {
 		vault_nodes => [ $service->can('nodes') ? eval { $service->nodes } : () ],
 		health      => sub { $self->_health(@_) },
 	);
+}
+# }}}
+
+# _deployed_before - whether this environment has a deploy behind it {{{
+# Exodus data marks a deploy that finished. An env that cannot say, or a
+# read that fails, counts as deployed, which is the safe side for a gate.
+sub _deployed_before {
+	my ($self) = @_;
+	my $env = $self->env;
+	return 1 unless $env->can('exodus_lookup');
+	my $exodus = eval { $env->exodus_lookup('.', {}) };
+	return 1 if $@;
+	return ref($exodus) eq 'HASH' ? (%$exodus ? 1 : 0) : (defined($exodus) && length($exodus) ? 1 : 0);
 }
 # }}}
 
