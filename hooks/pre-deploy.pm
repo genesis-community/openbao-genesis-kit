@@ -29,12 +29,14 @@ sub init {
 # Reads the unseal keys for post-deploy unsealing, and refuses a deploy that
 # would leave an initialized cluster with no copy of its shares anywhere.
 #
-# Kit 1.2 and earlier kept the shares inside the cluster they unseal. This
-# kit never reads them there, so before a deploy it checks that a copy
-# outside the cluster exists: the keys under secrets_base in the deploying
-# vault, or a handoff record that says holders keep them. An initialized
-# cluster with neither stops here, while the in-cluster copy can still be
-# read and copied out, and the message names the exact safe command.
+# Earlier kit versions kept the shares inside the cluster they unseal.
+# This kit never takes a share from there to unseal the cluster, and it
+# reads the in-cluster copy only to compare digests in memory, so before a
+# deploy it checks that a copy outside the cluster exists: the keys under
+# secrets_base in the deploying vault, or a handoff record that says
+# holders keep them. An initialized cluster with neither stops here, while
+# the in-cluster copy can still be read and copied out, and the message
+# names the exact safe command.
 sub perform {
 	my ($self) = @_;
 	my $env = $self->env;
@@ -355,7 +357,7 @@ sub _refuse_without_outside_copy {
 	}
 
 	return $self->_refuse($why,
-		$found // [ 'This kit never reads unseal keys from inside the cluster they unseal, so a deploy '.
+		$found // [ 'This kit never takes unseal keys from inside the cluster they unseal, so a deploy '.
 		  'now would leave it with no usable copy. It looked for the keys at %s and for a handoff '.
 		  'record at %s in the deploying vault.', $dest . 'vault/seal/keys', $dest . 'vault/seal/handoff' ],
 		@next,

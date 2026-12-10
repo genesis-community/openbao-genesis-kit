@@ -18,11 +18,15 @@ use POSIX qw(strftime);
 require(dirname(__FILE__) . '/_seal_custody.pm');
 
 # Options for every run() that can carry a share or the root token. Stderr
-# is kept apart, and both output streams stay out of the trace and out of
-# any error message Genesis builds from them. Every Genesis 3.2 build
-# honors redact_output and redact_stderr. Only a build with commit
-# 314a44d0 honors output => 'conceal', and no tagged release carries it
-# yet, so the redact options are what keep a share out of the trace.
+# is kept apart, and the options ask every Genesis build to keep both
+# output streams out of the trace and out of any error message it builds
+# from them, but the builds honor different options. Genesis 3.2.0 honors
+# redact_output only, and it writes stderr to the trace whatever the
+# options say. Later builds without commit 314a44d0 honor redact_output
+# and redact_stderr. A build with 314a44d0 honors neither, and conceals
+# both streams for redact => 1 or output => 'conceal'. So a share or the
+# root token travels only on stdout or stdin, never on stderr, and that
+# keeps it out of the trace on all three.
 my %SECRET_RUN = ( stderr => 0, redact => 1, redact_output => 1, redact_stderr => 1, output => 'conceal' );
 
 sub init {

@@ -29,7 +29,7 @@ sub cmd_details {
 	"via BOSH is checked and unsealed independently.\n".
 	"Seal keys are taken, in order, from the caller (post-deploy hands over\n".
 	"the keys it read before the deploy) and from the backup copy in the\n".
-	"deploying vault. The kit never reads a key from inside OpenBAO itself.\n".
+	"deploying vault. The kit never takes a key from inside OpenBAO itself.\n".
 	"If neither source has them, you will need to provide the unseal keys\n".
 	"when prompted. With seal holders, each holder decrypts their own share\n".
 	"and enters it at the prompt.\n";
@@ -351,7 +351,7 @@ sub _cluster_id {
 # _resolve_seal_keys - pick the seal keys to unseal with {{{
 # Keys handed over by the caller come first, because they were read before
 # the deploy. The backup copy in the deploying vault comes next, unless that
-# vault is this OpenBAO, since the kit never reads a key from inside the
+# vault is this OpenBAO, since the kit never takes a key from inside the
 # cluster it unseals. Takes the discovered nodes, when known, to tell.
 # Returns an arrayref, possibly empty, and never logs a value.
 sub _resolve_seal_keys {
@@ -392,7 +392,7 @@ sub _load_backup_seal_keys {
 			return [];
 		}
 		if ($is_cluster) {
-			info("The deploying vault is this OpenBAO, and the kit never reads seal keys from the cluster they unseal");
+			info("The deploying vault is this OpenBAO, and the kit never takes seal keys from the cluster they unseal");
 			return [];
 		}
 	}
