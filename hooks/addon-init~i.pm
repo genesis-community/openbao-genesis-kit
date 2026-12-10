@@ -175,8 +175,16 @@ sub _deploying_vault_ready {
 	return $self->_refuse("the deploying vault at #M{$url} is not ready ($status).")
 		unless $status eq 'ok';
 
-	my $exists = eval { $provider->has($dest) };
-	return $self->_refuse("could not check #C{$dest} in the deploying vault at #M{$url}.") if $@;
+	# A check that did not finish may hide a copy that is there, so it
+	# refuses as a copy would.  Service::Vault's has() reads a failed check
+	# as nothing stored in Genesis 3.2.0, so SealCustody checks instead.
+	my ( $exists, $failed ) = Genesis::Hook::Openbao::SealCustody::secret_exists( $provider, $dest );
+	return $self->_refuse(
+		"could not check #C{$dest} in the deploying vault at #M{$url}, because "
+		. ( $failed eq 'denied' ? 'the vault denied the read' : 'the check did not finish' )
+		. ". It may already hold the shares of a cluster that still exists, so init will not write there. Run init "
+		. "with a token that can read #C{$dest}, or check that the vault answers."
+	) unless defined $exists;
 	return $self->_refuse(
 		"the deploying vault at #M{$url} already holds #C{$dest}. Those may be the only shares of a cluster that "
 		. "still exists, so init will not replace them. If that cluster is gone for good, move the old copy aside first "

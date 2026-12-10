@@ -23,6 +23,8 @@ use FindBin;
 use Test::More;
 use JSON::PP;
 use File::Basename ();
+use lib "$FindBin::Bin/lib";
+use FakeSafe;
 
 require "$FindBin::Bin/../hooks/addon-init~i.pm";
 
@@ -65,11 +67,6 @@ package MockProvider {
 		die "connection refused\n" if $self->{status_dies};
 		return $self->{status} // 'ok';
 	}
-	sub has {
-		my ( $self, $path ) = @_;
-		push @{ $self->{calls} }, { op => 'has', args => [$path] };
-		return exists $self->{store}{$path} ? 1 : 0;
-	}
 	sub set_path {
 		my ( $self, $path, $data ) = @_;
 		push @{ $self->{calls} }, { op => 'set_path', args => [ $path, %$data ] };
@@ -80,6 +77,9 @@ package MockProvider {
 	sub query {
 		my ( $self, $opts, @args ) = @_;
 		push @{ $self->{calls} }, { op => 'query', opts => $opts, args => [@args] };
+		# safe exists: 0 for a secret that is there, 1 and nothing said for
+		# one that is not.
+		return exists $self->{store}{ $args[-1] } ? ( '', 0, '' ) : ( '', 1, '' ) if $args[0] eq 'exists';
 		return ( '', 2, 'permission denied' ) if $self->{query_error};
 		if ( $args[0] eq 'set' && $args[2] =~ /^(\w+)\@-$/ ) {
 			$self->{store}{ $args[1] }{$1} = $opts->{stdin};
@@ -341,6 +341,54 @@ subtest 'init refuses when the deploying vault already holds shares at the path'
 	ok( ( grep { index( $_, 'safe move -d secret/lab/openbao/vault/seal/keys secret/lab/openbao/vault/seal/keys-retired' ) >= 0 } @{ $r->{messages} } ),
 		'names the command that moves the old copy aside' );
 };
+
+# --- the existence check, through the real Service::Vault ----------------------
+
+# Service::Vault's has() answers false for a check that failed in Genesis
+# 3.2.0 and in some later builds, which would read as nothing stored and let
+# init write over the only shares of a live cluster. These run the real
+# Service::Vault of the library under test against a fake safe, as it is and
+# with read_flattened_secret hidden from can(), which is how the kit tells
+# the builds apart. Only status is answered here, because it dials the vault.
+package InitRealVault {
+	require Service::Vault;
+	our @ISA = ('Service::Vault');
+	sub status { 'ok' }
+}
+package InitOldVault {
+	our @ISA = ('InitRealVault');
+	sub can { my ( $self, $m ) = @_; return undef if $m eq 'read_flattened_secret'; return $self->SUPER::can($m) }
+}
+package main;
+
+my $DEST = 'secret/lab/openbao/vault/seal/keys';
+for my $class (qw/InitRealVault InitOldVault/) {
+	for my $case ( [ denied => 'denied' ], [ failed => 'failed' ] ) {
+		my ( $label, $answer ) = @$case;
+		subtest "init refuses when the check for an old copy is $label ($class)" => sub {
+			FakeSafe::start( $DEST => $answer );
+			my $r = drive( provider => bless( { url => 'https://10.0.0.5:8200', name => 'mgmt-vault' }, $class ) );
+			FakeSafe::stop();
+			is( scalar( init_calls($r) ), 0, 'never calls init' );
+			is( $r->{result}, 0, 'fails' );
+			ok( ( grep { /could not check/ && /may already hold/ } @{ $r->{messages} } ), 'says a copy may be there' )
+				or diag join( "\n", @{ $r->{messages} } );
+			ok( !( grep {/403|Errors|permission/} @{ $r->{messages} } ), 'never echoes what safe said' );
+		};
+	}
+	subtest "init refuses an old copy it finds, and passes a path that holds none ($class)" => sub {
+		FakeSafe::start( $DEST => { data => { key1 => 'OLD' } } );
+		my $r = drive( provider => bless( { url => 'https://10.0.0.5:8200', name => 'mgmt-vault' }, $class ) );
+		is( $r->{result}, 0, 'fails' );
+		ok( ( grep {/already holds/} @{ $r->{messages} } ), 'says the old copy is there' );
+
+		FakeSafe::start();
+		$r = drive( provider => bless( { url => 'https://10.0.0.5:8200', name => 'mgmt-vault' }, $class ) );
+		FakeSafe::stop();
+		ok( !( grep { /could not check|already holds/ } @{ $r->{messages} } ), 'finds nothing at an empty path' );
+		ok( ( grep {/did not accept a test write/} @{ $r->{messages} } ), 'and goes on to the test write, which the fake safe refuses' );
+	};
+}
 
 subtest 'init refuses a malformed holder list before anything else' => sub {
 	my $r = drive( params => { seal_threshold => 3 } );
