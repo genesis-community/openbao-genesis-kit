@@ -139,7 +139,7 @@ sub drive {
 			return defined($answer) ? ( $answer, 0, '' ) : ( '', 7, '' );
 		}
 		return ( '', 0, '' ) if $cmd =~ /^safe target /;
-		return ( $init_out, $o{init_rc} // 0, '' ) if $cmd =~ /^safe -T \S+ init\b/;
+		return ( $init_out, $o{init_rc} // 0, $o{init_err} // '' ) if $cmd =~ /^safe -T \S+ init\b/;
 		if ( $cmd =~ m{-X PUT .*https://[\d.]+/v1/sys/init$} ) {
 			if ( $cmd =~ /--data-binary \@(\S+)/ && -f $1 ) {
 				my $file = $1;
@@ -398,6 +398,30 @@ subtest 'shares are stored even when safe init exits non-zero after initializing
 	no_secret_in( 'nothing printed or logged holds a secret', $r->{printed}, @{ $r->{messages} } );
 };
 
+subtest 'what safe init says after a non-zero exit is shown without any share or the root token' => sub {
+	my $r = drive( init_rc => 1, init_err => "unseal failed with $SHARES[2] while using token $ROOT" );
+	no_secret_in( 'nothing logged holds a secret', @{ $r->{messages} } );
+	ok( ( grep {/safe said: unseal failed with .* while using token /} @{ $r->{messages} } ), 'still shows the rest of the message' );
+};
+
+# --- whether init may prompt -------------------------------------------------------------
+
+subtest 'a direct init prompts only from a terminal' => sub {
+	my $self = bless { env => MockEnv->new }, 'Genesis::Hook::Addon::Openbao::Init';
+	open( my $saved, '<&', \*STDIN ) or die "cannot save STDIN: $!";
+	open( STDIN, '<', '/dev/null' ) or die "cannot reopen STDIN: $!";
+	is( $self->_may_prompt, 0, 'does not prompt when stdin is not a terminal' );
+	SKIP: {
+		my $tty;
+		skip 'no terminal to test with', 1 unless open( $tty, '<', '/dev/tty' ) && -t $tty;
+		open( STDIN, '<&', $tty ) or die "cannot reopen STDIN: $!";
+		is( $self->_may_prompt, 1, 'prompts when stdin is a terminal' );
+	}
+	open( STDIN, '<&', $saved ) or die "cannot restore STDIN: $!";
+	$self->{allow_prompts} = 0;
+	is( $self->_may_prompt, 0, 'a caller that says no wins' );
+};
+
 # --- holder mode -----------------------------------------------------------------------
 
 sub holder_params {
@@ -463,6 +487,17 @@ subtest 'holder mode explains a lost sys/init answer from a node that is now ini
 	like( $text, qr/holds no data/, 'says nothing is lost with it' );
 	like( $text, qr/genesis lab-openbao b delete-deployment/, 'names the recreate step' );
 	no_secret_in( 'nothing printed or logged holds a secret', $r->{printed}, @{ $r->{messages} } );
+};
+
+subtest 'an OpenBAO error that echoes the root token is shown without it' => sub {
+	my $r = drive(
+		params        => holder_params(),
+		allow_prompts => 0,
+		sys_init_out  => JSON::PP->new->encode( { errors => ["could not encrypt for token $ROOT"], root_token => $ROOT } ),
+	);
+	is( $r->{result}, 0, 'fails' );
+	no_secret_in( 'nothing logged holds the root token', @{ $r->{messages} } );
+	ok( ( grep {/OpenBAO said: could not encrypt for token /} @{ $r->{messages} } ), 'still shows the error' );
 };
 
 subtest 'holder mode says to try again when a failed sys/init left the node uninitialized' => sub {

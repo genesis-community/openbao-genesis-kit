@@ -60,6 +60,17 @@ subtest 'IPv6 addresses compare in canonical form, brackets or not' => sub {
 	is( is_cluster( MockEnv->new, 'https://[2001:db8::9]', nodes => ['2001:db8::5'] ), 0, 'a different IPv6 address is elsewhere' );
 };
 
+subtest 'node URLs bracket IPv6 addresses once' => sub {
+	my $node_url = \&Genesis::Hook::Openbao::SealCustody::node_url;
+	is( $node_url->('10.0.20.5'),        'https://10.0.20.5',      'IPv4 stays bare' );
+	is( $node_url->('2001:db8::5'),      'https://[2001:db8::5]',  'IPv6 gets brackets' );
+	is( $node_url->('[2001:db8::5]'),    'https://[2001:db8::5]',  'brackets are not doubled' );
+	my %ids = ( 'https://[2001:db8::9]:8200' => 'cluster-a', 'https://[2001:db8::5]' => 'cluster-a' );
+	my $health = sub { exists $ids{ $_[0] } ? { cluster_id => $ids{ $_[0] } } : undef };
+	is( is_cluster( MockEnv->new, 'https://[2001:db8::9]:8200', nodes => ['[2001:db8::5]'], health => $health ), 1,
+		'asks a bracketed IPv6 node for its cluster_id' );
+};
+
 subtest 'a name that resolves to a node is this cluster' => sub {
 	is( is_cluster( MockEnv->new, 'https://vault.mgmt.example:443', nodes => \@NODES ), 1, 'resolves the deploying vault name' );
 };
