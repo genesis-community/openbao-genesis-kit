@@ -18,6 +18,7 @@ use warnings;
 use FindBin;
 use File::Temp qw(tempdir);
 use Test::More;
+use JSON::PP;
 
 require "$FindBin::Bin/../hooks/post-deploy.pm";
 require "$FindBin::Bin/../hooks/pre-deploy.pm";
@@ -420,9 +421,16 @@ sub predeploy_cluster {
 	local $ENV{GENESIS_PREDEPLOY_DATAFILE} = $file;
 	local *Service::Vault::find_by_target = sub { return () };
 	my %health = %{ $o{health} // {} };
+	# sys/seal-status answers on every initialized node, with the threshold
+	# the test names, unless the test says no node gives one.
+	my $t = $o{threshold} // 3;
 	local *Genesis::Hook::PreDeploy::Openbao::run = sub {
 		my $opts = ref( $_[0] ) eq 'HASH' ? shift : {};
 		return ( $health{$1}, 0, '' ) if $_[-1] =~ m{^https://([\d.]+)/v1/sys/health$} && defined $health{$1};
+		if ( $_[-1] =~ m{^https://([\d.]+)/v1/sys/seal-status$} && defined $health{$1} && $t ne 'none' ) {
+			my $h = JSON::PP::decode_json( $health{$1} );
+			return ( JSON::PP::encode_json( { %$h, t => $t, n => 5 } ), 0, '' ) if $h->{initialized};
+		}
 		return ( '', 7, '' );
 	};
 	my @messages;
@@ -602,6 +610,52 @@ subtest 'pre-deploy reads nothing through a load balancer to a cluster whose nod
 	$r = predeploy_cluster( label => 'lb-silent-deployed', exodus => $DEPLOYED, %o );
 	is( $r->{rc}, 0, 'refuses once the environment has been deployed' );
 	ok( !$r->{reads}, 'still reads nothing' );
+};
+
+# --- pre-deploy: the outside copy must reach the cluster's threshold ------------
+
+subtest 'pre-deploy refuses an outside copy with fewer keys than the threshold' => sub {
+	my $r = predeploy_cluster( label => 'short', health => { '10.0.20.5' => $OPEN }, data => { key1 => 'ONLYONEKEY' } );
+	is( $r->{rc}, 0, 'refuses, because one key cannot reach a threshold of 3' );
+	ok( !-e $r->{file}, 'writes no key file' );
+	like( $r->{text}, qr/needs 3 unseal keys/, 'names the threshold' );
+	like( $r->{text}, qr/holds only 1 usable/, 'names how many it found' );
+	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes/, 'names the override' );
+};
+
+subtest 'pre-deploy does not count an empty or malformed key' => sub {
+	my $r = predeploy_cluster( label => 'empty-key', health => { '10.0.20.5' => $OPEN },
+		data => { key1 => 'KEYONE', key2 => '', key3 => 'not a key!' } );
+	is( $r->{rc}, 0, 'refuses' );
+	like( $r->{text}, qr/key2, key3/, 'names the keys it could not use' );
+};
+
+subtest 'pre-deploy counts a key copied twice once' => sub {
+	my $r = predeploy_cluster( label => 'dup-key', health => { '10.0.20.5' => $OPEN },
+		data => { key1 => 'KEYONE', key2 => 'KEYONE', key3 => 'KEYTWO' } );
+	is( $r->{rc}, 0, 'refuses, because two distinct keys cannot reach a threshold of 3' );
+};
+
+subtest 'pre-deploy refuses when no node gives the threshold' => sub {
+	my $r = predeploy_cluster( label => 'no-threshold', threshold => 'none', health => { '10.0.20.5' => $OPEN },
+		data => { key1 => 'KEYONE', key2 => 'KEYTWO', key3 => 'KEYTHREE' } );
+	is( $r->{rc}, 0, 'refuses' );
+	ok( !-e $r->{file}, 'writes no key file' );
+	like( $r->{text}, qr/threshold/, 'says it could not read the threshold' );
+};
+
+subtest 'pre-deploy hands on an outside copy that reaches the threshold' => sub {
+	my $r = predeploy_cluster( label => 'enough', threshold => 3, health => { '10.0.20.5' => $OPEN },
+		data => { key1 => 'KEYONE', key2 => ' KEYTWO ', key3 => '', key4 => 'KEYTHREE', key5 => 'KEYONE' } );
+	is( $r->{rc}, 1, 'goes ahead' );
+	is( read_file( $r->{file} ), "KEYONE\nKEYTWO\nKEYTHREE", 'writes each usable key once, trimmed, in key order' );
+	like( $r->{text}, qr/key3/, 'still names the key it could not use' );
+};
+
+subtest 'pre-deploy deploys a short copy when the override is set' => sub {
+	local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
+	my $r = predeploy_cluster( label => 'short-override', health => { '10.0.20.5' => $OPEN }, data => { key1 => 'ONLYONEKEY' } );
+	is( $r->{rc}, 1, 'goes ahead' );
 };
 
 done_testing;

@@ -122,10 +122,31 @@ sub perform {
 
 	return $self->_refuse($unknown_why, @unknown_advice) if $state eq 'unknown';
 
-	my $path = defined($base) ? $base . 'vault/seal/keys' : undef;
-	my $data = defined($path) ? eval { $service->get($path) } : undef;
-	my $keys = Genesis::Hook::Openbao::SealCustody::seal_key_values($data);
+	my $path   = defined($base) ? $base . 'vault/seal/keys' : undef;
+	my $data   = defined($path) ? eval { $service->get($path) } : undef;
+	my $report = Genesis::Hook::Openbao::SealCustody::seal_key_report($data);
+	my $keys   = $report->{keys};
+	info(
+		'[[  - #Yr{#@{!} warning} >>%s at %s cannot unseal anything, because its value is empty or not a key',
+		join(', ', @{ $report->{bad} }), $path
+	) if @{ $report->{bad} };
+
 	if (@$keys) {
+		# An initialized cluster must be able to open with this copy alone,
+		# so it has to hold at least the cluster's threshold of keys.
+		if ($state eq 'initialized') {
+			my $threshold = $self->_threshold(@ips);
+			return $self->_refuse_without_outside_copy($base, $service, $unsealed,
+				"the kit could not read its unseal threshold from sys/seal-status on any node, so it cannot check the copy at $path",
+				[ 'Check that the bastion reaches the nodes with %s, and deploy again.', 'genesis ' . $env->name . ' do status' ],
+			) unless $threshold;
+			return $self->_refuse_without_outside_copy($base, $service, $unsealed,
+				sprintf('it needs %d unseal keys, but the copy at %s holds only %d usable distinct key(s)',
+					$threshold, $path, scalar(@$keys)),
+				[ 'A copy that cannot reach the threshold cannot unseal the cluster once the deploy restarts it.' ],
+			) if @$keys < $threshold;
+		}
+
 		info(
 			'[[  - >>found %d unseal keys at '.
 			'[#C{%s}:key[1-N]] - '.
@@ -187,8 +208,11 @@ sub _refuse {
 # }}}
 
 # _refuse_without_outside_copy - refuse, and say how to copy the shares out {{{
+# Takes the secrets base, the deploying vault, whether a node is unsealed,
+# the reason, and optionally the paragraph that explains what was found,
+# which replaces the default one.
 sub _refuse_without_outside_copy {
-	my ($self, $base, $service, $unsealed, $why) = @_;
+	my ($self, $base, $service, $unsealed, $why, $found) = @_;
 	my $env_name = $self->env->name;
 	$why = "this cluster is initialized and $why";
 
@@ -203,7 +227,7 @@ sub _refuse_without_outside_copy {
 	);
 
 	return $self->_refuse($why,
-		[ 'This kit never reads unseal keys from inside the cluster they unseal, so a deploy '.
+		$found // [ 'This kit never reads unseal keys from inside the cluster they unseal, so a deploy '.
 		  'now would leave it with no usable copy. It looked for the keys at %s and for a handoff '.
 		  'record at %s in the deploying vault.', $dest . 'vault/seal/keys', $dest . 'vault/seal/handoff' ],
 		($unsealed ? () : [ 'Unseal this cluster first, so its own copy can be read:%s', "\n\n      genesis $env_name do unseal\n" ]),
@@ -231,6 +255,21 @@ sub _deploying_vault_is_cluster {
 		vault_nodes => [ $service->can('nodes') ? eval { $service->nodes } : () ],
 		health      => sub { $self->_health(@_) },
 	);
+}
+# }}}
+
+# _threshold - the cluster's unseal threshold, from sys/seal-status {{{
+# sys/seal-status answers without a token. Returns the first threshold an
+# initialized node reports, or undef when none does.
+sub _threshold {
+	my ($self, @ips) = @_;
+	for my $ip (@ips) {
+		my $status = $self->_get_json(Genesis::Hook::Openbao::SealCustody::node_url($ip) . '/v1/sys/seal-status');
+		next unless ref($status) eq 'HASH' && _true($status->{initialized});
+		my $t = $status->{t};
+		return 0 + $t if defined($t) && !ref($t) && $t =~ /\A[0-9]+\z/ && $t >= 1;
+	}
+	return undef;
 }
 # }}}
 
@@ -272,14 +311,21 @@ sub _node_ips {
 sub _health {
 	my ($self, $base) = @_;
 	return undef unless defined $base;
-	return $self->{health}{$base} if exists $self->{health}{$base};
+	return $self->_get_json("$base/v1/sys/health");
+}
+
+# _get_json - an unauthenticated GET that answers a JSON map, or undef {{{
+sub _get_json {
+	my ($self, $url) = @_;
+	return $self->{answers}{$url} if exists $self->{answers}{$url};
 	my @curl = ('curl', '-sk');
 	push @curl, split(' ', $ENV{CURLOPTS}) if $ENV{CURLOPTS};
-	push @curl, ('-m', $ENV{TIMEOUT} // 3, "$base/v1/sys/health");
+	push @curl, ('-m', $ENV{TIMEOUT} // 3, $url);
 	my ($out, $rc) = run({ stderr => 0 }, @curl);
-	my $health = ($rc // 1) == 0 && $out ? eval { JSON::PP::decode_json($out) } : undef;
-	return $self->{health}{$base} = ref($health) eq 'HASH' ? $health : undef;
+	my $answer = ($rc // 1) == 0 && $out ? eval { JSON::PP::decode_json($out) } : undef;
+	return $self->{answers}{$url} = ref($answer) eq 'HASH' ? $answer : undef;
 }
+# }}}
 # }}}
 
 1;

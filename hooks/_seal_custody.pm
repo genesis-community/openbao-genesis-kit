@@ -366,6 +366,28 @@ sub seal_key_values {
 }
 # }}}
 
+# seal_key_report - the usable keys of a seal keys secret, and the unusable {{{
+# Takes the secret as read.  Returns { keys => [...], bad => [...] }: keys
+# holds each well-formed key1..keyN value once, trimmed, in key order, and
+# bad names each key whose value is empty or not well-formed.  A key copied
+# twice counts once, because it unseals only once.  Never logs a value.
+sub seal_key_report {
+	my ($data) = @_;
+	my (@keys, @bad, %seen);
+	return { keys => [], bad => [] } unless ref($data) eq 'HASH';
+	for my $name (sort { ($a =~ /(\d+)$/)[0] <=> ($b =~ /(\d+)$/)[0] } grep { /^key\d+$/ } keys %$data) {
+		my $value = $data->{$name};
+		$value =~ s/\A\s+|\s+\z//g if defined($value) && !ref($value);
+		unless (defined($value) && !ref($value) && $value =~ /\A[A-Za-z0-9+\/=]+\z/) {
+			push @bad, $name;
+			next;
+		}
+		push @keys, $value unless $seen{$value}++;
+	}
+	return { keys => \@keys, bad => \@bad };
+}
+# }}}
+
 sub _present { defined($_[0]) && !ref($_[0]) && $_[0] =~ /\S/ }
 
 1;
