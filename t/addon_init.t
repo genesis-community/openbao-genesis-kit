@@ -397,7 +397,7 @@ for my $class (qw/InitRealVault InitOldVault/) {
 		is( $r->{result}, 0, 'fails' );
 		ok( ( grep {/already holds/} @{ $r->{messages} } ), 'says the old copy is there' );
 
-		FakeSafe::start();
+		FakeSafe::start( 'secret/lab/openbao/vault/seal/init-preflight' => 'denied' );
 		$r = drive( provider => bless( { url => 'https://10.0.0.5:8200', name => 'mgmt-vault' }, $class ) );
 		FakeSafe::stop();
 		ok( !( grep { /could not check|already holds/ } @{ $r->{messages} } ), 'finds nothing at an empty path' );

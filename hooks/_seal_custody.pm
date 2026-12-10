@@ -12,8 +12,13 @@ package Genesis::Hook::Openbao::SealCustody;
 use v5.20;
 use warnings;
 use Digest::SHA qw(sha256_hex);
+use IO::Select ();
+use IPC::Open3 ();
+use JSON::PP ();
 use MIME::Base64 qw(decode_base64);
+use Scalar::Util ();
 use Socket ();
+use Symbol ();
 
 our $DEFAULT_THRESHOLD = 3;
 our $MIN_HOLDERS       = 3;
@@ -372,18 +377,23 @@ sub _expand_static_ip {
 # read_secret - read a secret from a vault, and say why a read did not finish {{{
 # Returns the secret, or undef when nothing is stored there, and a second
 # value that is undef for a read that finished, 'denied' when the vault
-# refused it, and 'failed' for any other failure.
+# refused it, and 'failed' for any other failure.  What the vault said is
+# never repeated.
 #
-# Genesis builds after 3.2.0 have read_flattened_secret, which tells
-# nothing stored from a read that failed.  Genesis 3.2.0 does not, and its
-# get answers {} for both, so on 3.2.0 a refused read would look like a
-# missing copy.  There, safe exists runs first, and get runs only on a
-# secret that it says is there, so an empty answer from get is a failure.
-# What the vault said is never repeated.
+# A real Service::Vault is read with quiet_safe, never with its own get or
+# read_flattened_secret.  Those ask Genesis not to trace safe's output, but
+# Genesis 3.2.0 and some later builds then parse it with load_yaml, which
+# runs spruce through the traced run and writes the parsed secret, every
+# share in it, to a TRACE log.  safe exists runs first, and get runs only
+# on a secret that it says is there, so a failed get is never read as
+# nothing stored.
+#
+# Any other provider is read through its own methods: read_flattened_secret
+# when it has one, and otherwise exists and then get.
 sub read_secret {
 	my ($vault, $path) = @_;
 	return (undef, 'failed') unless ref($vault) && defined($path);
-	if ($vault->can('read_flattened_secret')) {
+	if (!_is_service_vault($vault) && $vault->can('read_flattened_secret')) {
 		my $data = eval { $vault->read_flattened_secret($path) };
 		return (undef, read_failure($@)) if $@;
 		return (ref($data) eq 'HASH' && %$data ? $data : undef, undef);
@@ -391,6 +401,7 @@ sub read_secret {
 	my ($exists, $failed) = secret_exists($vault, $path);
 	return (undef, $failed) unless defined $exists;
 	return (undef, undef) unless $exists;
+	return _quiet_get($vault, $path) if _is_service_vault($vault);
 	my $data = eval { $vault->get($path) };
 	return (undef, read_failure($@)) if $@;
 	return (undef, 'failed') unless ref($data) eq 'HASH' && %$data;
@@ -401,25 +412,121 @@ sub read_secret {
 # secret_exists - whether a vault holds a secret at a path {{{
 # Returns 1 or 0, or undef with 'denied' or 'failed' when the check did not
 # finish.  Service::Vault's has answers false for a check that failed in
-# Genesis 3.2.0 and in some later builds, so this never uses it.  On a
-# build without read_flattened_secret it runs safe exists, which exits 0
-# for a secret that is there and 1 with nothing on stderr for one that is
-# not, and prints an error for anything else.
+# Genesis 3.2.0 and in some later builds, and read_flattened_secret reads,
+# and so logs, the whole secret, so a real vault is asked with safe exists,
+# which exits 0 for a secret that is there and 1 with nothing on stderr
+# for one that is not, and prints an error for anything else.
 sub secret_exists {
 	my ($vault, $path) = @_;
 	return (undef, 'failed') unless ref($vault) && defined($path);
-	if ($vault->can('read_flattened_secret')) {
+	if (!_is_service_vault($vault) && $vault->can('read_flattened_secret')) {
 		my $data = eval { $vault->read_flattened_secret($path) };
 		return (undef, read_failure($@)) if $@;
 		return (defined($data) ? 1 : 0, undef);
 	}
-	my ($out, $rc, $err) = eval { $vault->query({ stderr => 0 }, 'exists', $path) };
+	my ($out, $rc, $err) = _is_service_vault($vault)
+		? quiet_safe($vault, {}, 'exists', _safe_arg($path))
+		: eval { $vault->query({ stderr => 0 }, 'exists', $path) };
 	return (undef, read_failure($@)) if $@;
 	return (1, undef) if defined($rc) && $rc == 0;
 	my $said = join("\n", grep { /\S/ && !/\AWARNING: TLS certificate verification disabled/ }
 		map { s/\A\s+|\s+\z//gr } split(/\n/, ($err // '') . "\n" . ($out // '')));
 	return (0, undef) if defined($rc) && $rc == 1 && $said eq '';
 	return (undef, read_failure($said));
+}
+# }}}
+
+# _quiet_get - read a secret that safe exists found, out of every log {{{
+# safe prints the secret as YAML, and spruce turns it into JSON, both
+# through quiet_run.  A read that fails or answers anything but a map of
+# keys is a failure.
+sub _quiet_get {
+	my ($vault, $path) = @_;
+	my ($yaml, $rc, $err) = quiet_safe($vault, {}, 'get', _safe_arg($path));
+	return (undef, read_failure($err)) if !defined($rc) || $rc != 0;
+	return (undef, 'failed') unless defined($yaml) && $yaml =~ /\S/;
+	my ($json, $jrc) = quiet_run({ stdin => $yaml }, 'spruce', 'json');
+	return (undef, 'failed') if !defined($jrc) || $jrc != 0;
+	my $data = eval { JSON::PP::decode_json($json) };
+	return (undef, 'failed') unless ref($data) eq 'HASH' && %$data;
+	return ($data, undef);
+}
+# }}}
+
+# _is_service_vault - whether a provider is Genesis's own Service::Vault {{{
+sub _is_service_vault {
+	my ($vault) = @_;
+	return Scalar::Util::blessed($vault) && $vault->isa('Service::Vault') ? 1 : 0;
+}
+# }}}
+
+# _safe_arg - a path as safe reads it, with : and ^ escaped {{{
+# safe splits a path at its last unescaped colon and reads a trailing ^N
+# as a version.  An ordinary path is passed as it is.
+sub _safe_arg {
+	my ($path) = @_;
+	return $path =~ /[\\:^]/ ? $path =~ s/([\\:^])/\\$1/gr : $path;
+}
+# }}}
+
+# quiet_safe - run safe against a vault, out of every Genesis log {{{
+# Targets the vault the way Service::Vault's query does, with SAFE_TARGET
+# set to its ref and safe's DEBUG off.  Returns what quiet_run returns.
+sub quiet_safe {
+	my ($vault, $opts, @args) = @_;
+	my %env = (DEBUG => '', SAFE_TARGET => scalar($vault->ref), %{ ($opts || {})->{env} || {} });
+	return quiet_run({ %{ $opts || {} }, env => \%env }, 'safe', @args);
+}
+# }}}
+
+# quiet_run - run a command through the kit's own pipes {{{
+# Genesis's run traces the command and, at TRACE, what it printed, so
+# anything that carries a share runs here instead.  It runs no shell and
+# logs nothing.  stdin goes through a pipe, never a file.  env sets each
+# variable it names, and an undef value removes one.  Returns the output,
+# the exit code, and what the command printed on stderr, with an exit code
+# of -1 when the command could not start or died by a signal.
+sub quiet_run {
+	my ($opts, @cmd) = @_;
+	$opts ||= {};
+	local %ENV = %ENV;
+	my $env = $opts->{env} || {};
+	for my $name (keys %$env) {
+		if (defined $env->{$name}) { $ENV{$name} = $env->{$name} } else { delete $ENV{$name} }
+	}
+	local $SIG{PIPE} = 'IGNORE';
+
+	my ($in, $out, $err) = (Symbol::gensym(), Symbol::gensym(), Symbol::gensym());
+	my $pid = eval { IPC::Open3::open3($in, $out, $err, @cmd) };
+	return (undef, -1, "could not run $cmd[0]") unless $pid;
+
+	my $pending = defined($opts->{stdin}) ? "$opts->{stdin}" : '';
+	my $reading = IO::Select->new($out, $err);
+	my $writing = IO::Select->new;
+	if (length $pending) { $writing->add($in) } else { close($in) }
+	my %got = (out => '', err => '');
+	while ($reading->count || $writing->count) {
+		my ($r, $w) = IO::Select->select($reading, $writing, undef);
+		for my $fh (@{ $w || [] }) {
+			my $n = syswrite($fh, $pending, 65536);
+			substr($pending, 0, $n) = '' if defined $n;
+			next if defined($n) && length($pending);
+			$writing->remove($fh);
+			close($fh);
+		}
+		for my $fh (@{ $r || [] }) {
+			my $n = sysread($fh, my $chunk, 65536);
+			if ($n) {
+				$got{ $fh == $out ? 'out' : 'err' } .= $chunk;
+				next;
+			}
+			$reading->remove($fh);
+			close($fh);
+		}
+	}
+	waitpid($pid, 0);
+	my $rc = ($? & 127) ? -1 : $? >> 8;
+	return ($got{out}, $rc, $got{err});
 }
 # }}}
 

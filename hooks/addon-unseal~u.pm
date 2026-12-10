@@ -397,9 +397,18 @@ sub _load_backup_seal_keys {
 		}
 	}
 
+	# read_secret keeps every share out of the Genesis logs, which the
+	# vault's own get does not do on every Genesis build.
 	my $path = eval { $self->env->secrets_base() . 'vault/seal/keys' };
-	my $data = $vault && $path ? eval { $vault->get($path) } : undef;
+	my ($data, $failed) = $vault && $path
+		? Genesis::Hook::Openbao::SealCustody::read_secret($vault, $path)
+		: (undef, undef);
 
+	if ($failed) {
+		info("Could not read the backup seal keys from the deploying vault: %s",
+			$failed eq 'denied' ? 'the vault denied the read' : 'the read did not finish');
+		return [];
+	}
 	unless (ref($data) eq 'HASH' && %$data) {
 		info("No backup seal keys found in the deploying vault");
 		return [];

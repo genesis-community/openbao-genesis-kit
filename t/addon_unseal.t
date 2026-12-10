@@ -60,10 +60,17 @@ sub has {
 	return 1 if $self->{mounted} && $path eq '/secret/lab/openbao/vault/seal/secret-mount';
 	return 0;
 }
-# The strict reader, for the secret-mount record: mounted holds the record,
-# or 1 for one written by this kit for the cluster with id cluster-a.
+# The strict reader.  For the secret-mount record, mounted holds the
+# record, or 1 for one written by this kit for the cluster with id
+# cluster-a.  For the backup keys it answers what get does, and dies when
+# the vault is unreachable, as Service::Vault does.
 sub read_flattened_secret {
 	my ($self, $path) = @_;
+	if ($path eq '/secret/lab/openbao/vault/seal/keys') {
+		push @{ $self->{reads} }, $path;
+		die "vault unreachable\n" if $self->{fail};
+		return $self->{data} && %{ $self->{data} } ? $self->{data} : undef;
+	}
 	push @{ $self->{checks} }, $path;
 	return undef unless $path eq '/secret/lab/openbao/vault/seal/secret-mount' && $self->{mounted};
 	return ref( $self->{mounted} ) ? $self->{mounted} : { mounted_by => 'openbao unseal', cluster_id => 'cluster-a' };

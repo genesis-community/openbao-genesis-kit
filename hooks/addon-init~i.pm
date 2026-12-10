@@ -520,7 +520,9 @@ sub _store_shares {
 		}
 	}
 
-	my $back = eval { $provider->get($path) };
+	# Read back out of every Genesis log: Genesis's own get can trace the
+	# parsed secret.
+	my ($back) = Genesis::Hook::Openbao::SealCustody::read_secret( $provider, $path );
 	for my $i ( 0 .. $#$shares ) {
 		my $key   = $prefix . ( $i + 1 );
 		my $value = ref($back) eq 'HASH' ? $back->{$key} : undef;

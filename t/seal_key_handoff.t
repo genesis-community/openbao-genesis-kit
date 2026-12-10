@@ -933,6 +933,22 @@ for my $kind (@VAULT_KINDS) {
 		FakeSafe::stop();
 	};
 
+	subtest "read_secret reads a path that holds a colon ($what)" => sub {
+		my $odd = 'secret/lab/open:bao/vault/seal/keys';
+		my $v   = real_vault( $class, $odd => $THREE );
+		my ( $data, $failed ) = Genesis::Hook::Openbao::SealCustody::read_secret( $v, $odd );
+		is( ref($data) && scalar( keys %$data ), 3, 'reads the whole secret, not one key of another path' );
+		is( $failed, undef, 'with no failure' );
+		FakeSafe::stop();
+	};
+
+	subtest "read_secret says a read failed when safe exists finds an empty secret ($what)" => sub {
+		my $v = real_vault( $class, $KEYS => { data => {} } );
+		is_deeply( [ Genesis::Hook::Openbao::SealCustody::read_secret( $v, $KEYS ) ], [ undef, 'failed' ],
+			'an empty answer for a secret that is there is never nothing stored' );
+		FakeSafe::stop();
+	};
+
 	subtest "read_secret says a read failed when the secret is there but get answers nothing ($what)" => sub {
 		my $v = real_vault( $class, $KEYS => 'gone' );
 		is_deeply( [ Genesis::Hook::Openbao::SealCustody::read_secret( $v, $KEYS ) ], [ undef, 'failed' ],
