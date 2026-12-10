@@ -63,7 +63,7 @@ sub perform {
 		if (@$keys) {
 			info("Found unseal keys from pre-deploy, unsealing every node with them...");
 		} else {
-			info("No pre-deploy seal keys found - looking for the stored and backup copies");
+			info("No pre-deploy seal keys found - looking for the deploying-vault backup, then asking for them");
 		}
 		$self->_show_manual_instructions unless $self->_unseal_all_nodes($keys);
 	} else {

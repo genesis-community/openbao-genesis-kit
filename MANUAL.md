@@ -198,9 +198,9 @@ Environments that earlier kit versions initialized keep a plain copy at `secret/
 
 2. If this OpenBAO is the secrets vault Genesis deploys it from, the bastion runs a Genesis version that takes unseal shares from the operator. An older Genesis looks for the shares inside the vault before every deploy of it and stops when it finds none.
 
-3. We deploy the environment with this kit version. It initializes nothing, the BOSH diff is empty, and the kit stops reading the in-cluster copy.
+3. Before we deploy this kit version, we check that the copy outside the cluster, in the vault that deployed this OpenBAO before it held its own secrets, matches the in-cluster copy. The comparison uses digests and never prints a value. When the outside copy is missing or differs, we stop and restore it first, while the in-cluster copy can still be read.
 
-4. We check that the copy outside the cluster, in the vault that deployed this OpenBAO before it held its own secrets, matches the in-cluster copy. The comparison uses digests and never prints a value. When the outside copy is missing or differs, we stop and restore it first.
+4. We deploy the environment with this kit version. It initializes nothing, the BOSH diff is empty, and the kit stops reading the in-cluster copy. If the outside copy was skipped, the pre-deploy hook refuses the deploy of an initialized cluster whose deploying vault holds neither `<secrets_base>vault/seal/keys` nor a handoff record, and it prints the `safe` command that copies the in-cluster shares out. Setting `OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes` overrides that refusal, and the keys then have to be entered by hand at every unseal.
 
 5. Each share is encrypted to a holder, and the handoff is recorded.
 

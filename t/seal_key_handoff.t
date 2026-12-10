@@ -227,8 +227,10 @@ subtest 'auto-init reports a failed init without unsealing' => sub {
 
 package MockService {
 	sub new { my ( $c, %a ) = @_; bless { url => 'https://10.99.0.10:8200', %a }, $c }
-	sub url { $_[0]->{url} }
-	sub get { my ( $self, $path ) = @_; push @{ $self->{reads} }, $path; return $self->{data} }
+	sub url  { $_[0]->{url} }
+	sub name { 'mgmt-vault' }
+	sub get  { my ( $self, $path ) = @_; push @{ $self->{reads} }, $path; return $self->{data} }
+	sub has  { my ( $self, $path ) = @_; push @{ $self->{checks} }, $path; return $self->{handoff} && $path =~ m{vault/seal/handoff$} ? 1 : 0 }
 }
 package MockStore  { sub new { my ( $c, %a ) = @_; bless {%a}, $c } sub service { $_[0]->{service} } }
 package MockPreEnv {
@@ -392,6 +394,95 @@ subtest 'pre-deploy reads nothing from a load balancer in front of this cluster'
 	};
 	my $r = predeploy_against( label => 'lb', url => 'https://10.0.20.50' );
 	ok( !$r->{reads}, 'never reads a vault with this cluster\'s cluster_id' );
+};
+
+# --- pre-deploy: refuses to deploy an initialized cluster with no outside copy -----------
+
+# predeploy_cluster - run pre-deploy against nodes that answer sys/health
+#   health   { ip => answer } for the static IPs, the rest do not answer
+#   url      the deploying vault, default somewhere else
+#   data     what it holds at vault/seal/keys, default nothing
+#   handoff  whether it holds a handoff record
+sub predeploy_cluster {
+	my (%o) = @_;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	my $file = "$tmp/predeploy-c1-$o{label}";
+	unlink $file;
+	local $ENV{GENESIS_PREDEPLOY_DATAFILE} = $file;
+	local *Service::Vault::find_by_target = sub { return () };
+	my %health = %{ $o{health} // {} };
+	local *Genesis::Hook::PreDeploy::Openbao::run = sub {
+		my $opts = ref( $_[0] ) eq 'HASH' ? shift : {};
+		return ( $health{$1}, 0, '' ) if $_[-1] =~ m{^https://([\d.]+)/v1/sys/health$} && defined $health{$1};
+		return ( '', 7, '' );
+	};
+	my @messages;
+	local *Genesis::Hook::PreDeploy::Openbao::info = sub {
+		my $fmt = shift // '';
+		push @messages, @_ ? sprintf( $fmt, @_ ) : $fmt;
+	};
+	my $service = MockService->new( url => $o{url} // 'https://10.99.0.10:8200', data => $o{data} // {}, handoff => $o{handoff} );
+	my $env     = MockPreEnv->new( store => MockStore->new( service => $service ), domain => $o{domain} );
+	my $self    = bless { env => $env }, 'Genesis::Hook::PreDeploy::Openbao';
+	my $rc      = $self->perform;
+	return { rc => $rc, file => $file, reads => $service->{reads}, text => join( "\n", @messages ) };
+}
+
+my $OPEN   = '{"initialized":true,"sealed":false,"standby":false,"cluster_id":"cluster-a"}';
+my $SEALED = '{"initialized":true,"sealed":true,"standby":true}';
+my $FRESH  = '{"initialized":false,"sealed":true,"standby":true}';
+
+subtest 'pre-deploy refuses an initialized cluster with no outside copy' => sub {
+	my $r = predeploy_cluster( label => 'refuse', health => { '10.0.20.5' => $OPEN } );
+	is( $r->{rc}, 0, 'refuses, so the deploy stops before BOSH' );
+	ok( !-e $r->{file}, 'writes no key file' );
+	like( $r->{text}, qr/Refusing to deploy/, 'says it refuses' );
+	like( $r->{text}, qr{secret/lab/openbao/vault/seal/keys}, 'names the missing outside copy' );
+	like( $r->{text}, qr{secret/lab/openbao/vault/seal/handoff}, 'names the missing handoff record' );
+	my $copy = q{for k in $(safe -T lab-openbao get --keys secret/vault/seal/keys); do }
+		. q{safe -T lab-openbao get "secret/vault/seal/keys:$k" | tr -d '\n' | }
+		. q{safe -T mgmt-vault set secret/lab/openbao/vault/seal/keys "$k@-"; done};
+	ok( index( $r->{text}, $copy ) >= 0, 'names the exact safe command that copies the in-cluster shares out' ) or diag $r->{text};
+	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes/, 'names the override' );
+};
+
+subtest 'pre-deploy tells a sealed cluster to unseal before the copy' => sub {
+	my $r = predeploy_cluster( label => 'sealed', health => { '10.0.20.5' => $SEALED, '10.0.20.6' => $SEALED } );
+	is( $r->{rc}, 0, 'refuses' );
+	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names the unseal step first' );
+};
+
+subtest 'pre-deploy deploys an initialized cluster with a handoff record' => sub {
+	my $r = predeploy_cluster( label => 'handoff', health => { '10.0.20.5' => $OPEN }, handoff => 1 );
+	is( $r->{rc}, 1, 'goes ahead' );
+	like( $r->{text}, qr/holders/, 'says the holders unseal it' );
+};
+
+subtest 'pre-deploy deploys a cluster that is not initialized or not there yet' => sub {
+	is( predeploy_cluster( label => 'fresh', health => { '10.0.20.5' => $FRESH } )->{rc}, 1, 'an uninitialized node' );
+	is( predeploy_cluster( label => 'first' )->{rc}, 1, 'no node answers, as on a first deploy' );
+};
+
+subtest 'pre-deploy deploys when the override is set' => sub {
+	local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
+	my $r = predeploy_cluster( label => 'override', health => { '10.0.20.5' => $OPEN } );
+	is( $r->{rc}, 1, 'goes ahead' );
+	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY/, 'says why' );
+};
+
+subtest 'pre-deploy refuses when it cannot tell where the deploying vault is' => sub {
+	my $r = predeploy_cluster( label => 'unknown', url => 'https://vault.nowhere.invalid', health => { '10.0.20.5' => $OPEN } );
+	is( $r->{rc}, 0, 'refuses, which is the safe side for a deploy' );
+	ok( !$r->{reads}, 'reads nothing' );
+	like( $r->{text}, qr/cannot tell whether the deploying vault is this OpenBAO/, 'says why' );
+};
+
+subtest 'pre-deploy leaves a self-hosted cluster to Genesis' => sub {
+	my $r = predeploy_cluster( label => 'self', url => 'https://10.0.20.5', health => { '10.0.20.5' => $OPEN } );
+	is( $r->{rc}, 1, 'goes ahead' );
+	ok( !$r->{reads}, 'reads nothing from this cluster' );
+	like( $r->{text}, qr/Genesis/, 'says Genesis unseals a vault that holds its own secrets' );
 };
 
 done_testing;

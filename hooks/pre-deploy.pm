@@ -26,72 +26,142 @@ sub init {
 # }}}
 
 # perform - Main hook execution {{{
+# Reads the unseal keys for post-deploy unsealing, and refuses a deploy that
+# would leave an initialized cluster with no copy of its shares anywhere.
+#
+# Kit 1.2 and earlier kept the shares inside the cluster they unseal. This
+# kit never reads them there, so before a deploy it checks that a copy
+# outside the cluster exists: the keys under secrets_base in the deploying
+# vault, or a handoff record that says holders keep them. An initialized
+# cluster with neither stops here, while the in-cluster copy can still be
+# read and copied out, and the message names the exact safe command.
 sub perform {
 	my ($self) = @_;
+	my $env = $self->env;
 
-	# Read the unseal keys for post-deploy unsealing. They come only from the
-	# backup copy the init addon wrote to the deploying vault, and only when
-	# that vault is somewhere other than this OpenBAO, because the kit never
-	# reads a share from inside the cluster the share unseals.
-	$self->env->notify(" #iu{pre-deploy}: Retrieving unseal keys for post-deploy unsealing");
-	my ($keys, $source) = $self->_keys_from_deploying_vault;
+	$env->notify(" #iu{pre-deploy}: Retrieving unseal keys for post-deploy unsealing");
 
-	unless ($keys && @$keys) {
+	my $base    = eval { $env->secrets_base() };
+	my $service = eval { $env->secrets_store->service };
+	my @health  = grep { defined }
+		map { $self->_health(Genesis::Hook::Openbao::SealCustody::node_url($_)) } $self->_node_ips;
+	my $initialized = grep { _true($_->{initialized}) } @health;
+	my $unsealed    = grep { _true($_->{initialized}) && defined($_->{sealed}) && !_true($_->{sealed}) } @health;
+
+	my $is_cluster = $service ? $self->_deploying_vault_is_cluster($service) : undef;
+
+	if ($is_cluster) {
 		info(
-			'[[  - #Yr{#@{!} warning} >>no unseal keys found in the deploying vault - '.
-			'automatic unseal will not be available'
+			'[[  - #Yr{#@{!} warning} >>the deploying vault is this OpenBAO, so the kit reads no unseal '.
+			'keys from it and cannot check for a copy outside the cluster; Genesis unseals a vault '.
+			'that holds its own secrets before it writes them'
 		);
 		return $self->done(1);
 	}
 
-	info(
-		'[[  - >>found %d unseal keys at '.
-		'[#C{%s}:key[1-N]] - '.
-		'automatic unseal will be available after deployment',
-		scalar(@$keys), $source
-	);
-	mkfile_or_fail($ENV{GENESIS_PREDEPLOY_DATAFILE}, join("\n", @$keys));
-
-	return $self->done(1);
-}
-# }}}
-
-# _keys_from_deploying_vault - read the init addon's backup copy {{{
-# The init addon writes the keys under this env's secrets_base in the
-# deploying vault. Returns (\@keys, $path), or an empty list when there is no
-# copy, or when the deploying vault is this OpenBAO, which would make the
-# copy an in-cluster one. When the kit cannot tell whether the deploying
-# vault is this OpenBAO, it reads nothing, because the safe side for a
-# reader is never to touch what may be an in-cluster copy.
-sub _keys_from_deploying_vault {
-	my ($self) = @_;
-	my $env = $self->env;
-
-	my $path = eval { $env->secrets_base() . 'vault/seal/keys' };
-	return () unless $path;
-	my $service = eval { $env->secrets_store->service };
-	return () unless $service;
-
-	my $is_cluster = $self->_deploying_vault_is_cluster($service);
+	# When the kit cannot tell, it reads nothing, and it refuses to deploy an
+	# initialized cluster, because the safe side for a deploy is to stop
+	# while the in-cluster copy can still be copied out.
 	unless (defined $is_cluster) {
 		info(
 			'[[  - #Yr{#@{!} warning} >>the kit cannot tell whether the deploying vault is this OpenBAO, '.
 			'so it reads no unseal keys from it'
 		);
-		return ();
-	}
-	if ($is_cluster) {
-		info(
-			'[[  - #Yr{#@{!} warning} >>the deploying vault is this OpenBAO, and the kit never '.
-			'reads unseal keys from the cluster they unseal'
-		);
-		return ();
+		return $self->done(1) unless $initialized;
+		return $self->_refuse_without_outside_copy($base, $service, $unsealed,
+			'the kit cannot check the deploying vault for a copy outside the cluster');
 	}
 
-	my $data = eval { $service->get($path) };
+	my $path = defined($base) ? $base . 'vault/seal/keys' : undef;
+	my $data = defined($path) ? eval { $service->get($path) } : undef;
 	my $keys = Genesis::Hook::Openbao::SealCustody::seal_key_values($data);
-	return () unless @$keys;
-	return ($keys, $path);
+	if (@$keys) {
+		info(
+			'[[  - >>found %d unseal keys at '.
+			'[#C{%s}:key[1-N]] - '.
+			'automatic unseal will be available after deployment',
+			scalar(@$keys), $path
+		);
+		mkfile_or_fail($ENV{GENESIS_PREDEPLOY_DATAFILE}, join("\n", @$keys));
+		return $self->done(1);
+	}
+
+	if (defined($base) && eval { $service->has($base . 'vault/seal/handoff') }) {
+		info(
+			'[[  - >>the shares are held by the seal holders named in the handoff record, '.
+			'so the holders unseal this cluster after deployment'
+		);
+		return $self->done(1);
+	}
+
+	unless ($initialized) {
+		info(
+			'[[  - >>no unseal keys found in the deploying vault, and no node reports that it is '.
+			'initialized, so there are no shares to keep yet'
+		);
+		return $self->done(1);
+	}
+
+	return $self->_refuse_without_outside_copy($base, $service, $unsealed,
+		'the deploying vault holds neither the unseal keys nor a handoff record');
+}
+# }}}
+
+# _refuse_without_outside_copy - stop a deploy that would strand the shares {{{
+# Returns done(0) after naming the copy command, unless the operator set
+# OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY, in which case it says so and goes on.
+sub _refuse_without_outside_copy {
+	my ($self, $base, $service, $unsealed, $why) = @_;
+	my $env_name = $self->env->name;
+
+	if (($ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} // '') =~ /\A(?:1|y|yes|true)\z/i) {
+		info(
+			'[[  - #Yr{#@{!} warning} >>this cluster is initialized and %s, but '.
+			'OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY is set, so the deploy goes ahead and '.
+			'the unseal keys must be entered by hand',
+			$why
+		);
+		return $self->done(1);
+	}
+
+	my $dest = defined($base) ? $base : "secret/$env_name/openbao/";
+	$dest =~ s{\A/+}{};
+	my $target = (eval { $service->name } // '') || '<deploying-vault-target>';
+	my $copy = sprintf(
+		q{for k in $(safe -T %s get --keys secret/vault/seal/keys); do }.
+		q{safe -T %s get "secret/vault/seal/keys:$k" | tr -d '\n' | }.
+		q{safe -T %s set %svault/seal/keys "$k@-"; done},
+		$env_name, $env_name, $target, $dest
+	);
+
+	info('[[  - #R{#@{x} error} >>Refusing to deploy, because this cluster is initialized and %s.', $why);
+	info(
+		'[[    >>This kit never reads unseal keys from inside the cluster they unseal, so a deploy '.
+		'now would leave it with no usable copy. It looked for the keys at %s and for a handoff '.
+		'record at %s in the deploying vault.',
+		$dest . 'vault/seal/keys', $dest . 'vault/seal/handoff'
+	);
+	info(
+		'[[    >>Unseal this cluster first, so its own copy can be read:%s',
+		"\n\n      genesis $env_name do unseal\n"
+	) unless $unsealed;
+	info(
+		'[[    >>Copy the shares that kit 1.2 and earlier kept in the cluster to the deploying vault:%s',
+		"\n\n      $copy\n"
+	);
+	info(
+		'[[    >>Then check that both copies match and deploy again. To deploy without a copy '.
+		'outside the cluster, set %s and enter the keys by hand at each unseal.',
+		'OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes'
+	);
+	return $self->done(0);
+}
+
+sub _true {
+	my ($v) = @_;
+	return 0 unless defined $v;
+	return 0 if !ref($v) && ($v eq 'false' || $v eq '0' || $v eq '');
+	return $v ? 1 : 0;
 }
 # }}}
 
