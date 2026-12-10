@@ -21,6 +21,9 @@ use warnings;
 use FindBin;
 use Test::More;
 use JSON::PP;
+use Digest::SHA ();
+use lib "$FindBin::Bin/lib";
+use FakeSafe;
 
 require "$FindBin::Bin/../hooks/addon-unseal~u.pm";
 
@@ -49,6 +52,7 @@ sub secrets_base { '/secret/lab/openbao/' }
 package MockVault;
 sub new { my ($c, %a) = @_; bless { url => 'https://10.99.0.10:8200', %a }, $c }
 sub url { $_[0]->{url} }
+sub name { $_[0]->{name} }
 sub get {
 	my ($self, $path) = @_;
 	push @{ $self->{reads} }, $path;
@@ -74,6 +78,10 @@ sub read_flattened_secret {
 		return $self->{data} && %{ $self->{data} } ? $self->{data} : undef;
 	}
 	push @{ $self->{checks} }, $path;
+	if ( $path eq '/secret/lab/openbao/vault/seal/handoff' ) {
+		die "safe exited 1: !! Code: 403. Errors:\n* permission denied\n" if $self->{deny_handoff};
+		return $self->{handoff} ? { share1 => 'CIPHERTEXT', threshold => 2, shares => 3 } : undef;
+	}
 	return undef unless $path eq '/secret/lab/openbao/vault/seal/secret-mount' && $self->{mounted};
 	return ref( $self->{mounted} ) ? $self->{mounted} : { mounted_by => 'openbao unseal', cluster_id => 'cluster-a' };
 }
@@ -773,6 +781,77 @@ subtest '_resolve_seal_keys falls back to the deploying vault backup' => sub {
 	);
 	is_deeply( $vault->{reads}, ['/secret/lab/openbao/vault/seal/keys'], 'reads the backup under secrets_base' );
 };
+
+# A plain copy beside a handoff record means one of them belongs to an
+# earlier cluster. A sealed node reports no cluster_id, and its threshold
+# and share count can only rule a copy out, never in, so the kit cannot
+# tell which copy is this cluster's and takes neither.
+sub resolve_beside_handoff {
+	my (%o) = @_;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	my @said;
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
+	my $vault = MockVault->new( name => 'mgmt-vault', data => { key1 => 'BACKUPKEYONE', key2 => 'BACKUPKEYTWO' }, %o );
+	my $self  = build_self( vault => $vault );
+	install_run( sub { return ( '', 1 ) } );
+	return { keys => $self->_resolve_seal_keys($NODES), said => \@said, vault => $vault };
+}
+
+subtest '_resolve_seal_keys takes no plain keys when a handoff record is also there' => sub {
+	my $r = resolve_beside_handoff( handoff => 1 );
+	is_deeply( $r->{keys}, [], 'returns no keys, so holders or the operator supply them' );
+	ok( ( grep { m{/secret/lab/openbao/vault/seal/handoff} } @{ $r->{vault}{checks} } ), 'checks for the handoff record' );
+	ok( ( grep { /earlier cluster/ } @{ $r->{said} } ), 'says one copy belongs to an earlier cluster' );
+	ok( ( grep { index( $_, 'safe -T mgmt-vault move -d secret/lab/openbao/vault/seal/keys secret/lab/openbao/vault/seal/keys-retired' ) >= 0 } @{ $r->{said} } ),
+		'names the move that retires the plain copy' );
+	ok( ( grep { index( $_, 'safe -T mgmt-vault move -d secret/lab/openbao/vault/seal/handoff secret/lab/openbao/vault/seal/handoff-retired' ) >= 0 } @{ $r->{said} } ),
+		'names the move that retires the handoff record' );
+	ok( !( grep { /BACKUPKEY/ } @{ $r->{said} } ), 'never says a key' );
+};
+
+subtest '_resolve_seal_keys takes no plain keys when the handoff check does not finish' => sub {
+	my $r = resolve_beside_handoff( deny_handoff => 1 );
+	is_deeply( $r->{keys}, [], 'returns no keys, since a record may be there' );
+	ok( ( grep { /could not check/i } @{ $r->{said} } ), 'says the check did not finish' );
+};
+
+subtest '_resolve_seal_keys takes the plain keys when no handoff record is there' => sub {
+	my $r = resolve_beside_handoff();
+	is_deeply( $r->{keys}, [ 'BACKUPKEYONE', 'BACKUPKEYTWO' ], 'returns the backup keys' );
+};
+
+# The same through the real Service::Vault of the library under test,
+# against a fake safe, with and without read_flattened_secret.
+package UnsealOldVault {
+	require Service::Vault;
+	our @ISA = ('Service::Vault');
+	sub can { my ( $self, $m ) = @_; return undef if $m eq 'read_flattened_secret'; return $self->SUPER::can($m) }
+}
+package main;
+
+for my $class (qw/Service::Vault UnsealOldVault/) {
+	my $share = sub { unpack( 'H*', Digest::SHA::sha256( $_[0] ) ) . '01' };
+	my $plain = { data => { key1 => $share->('ONE'), key2 => $share->('TWO') } };
+	my $resolve = sub {
+		my (%paths) = @_;
+		no warnings 'redefine', 'once';
+		local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { };
+		FakeSafe::start( 'secret/lab/openbao/vault/seal/keys' => $plain, %paths );
+		my $self = build_self( vault => bless( { url => 'https://10.99.0.10:8200', name => 'mgmt-vault' }, $class ) );
+		install_run( sub { return ( '', 1 ) } );
+		my $keys = $self->_resolve_seal_keys($NODES);
+		FakeSafe::stop();
+		return $keys;
+	};
+	subtest "_resolve_seal_keys reads the plain copy beside a handoff record as neither's ($class)" => sub {
+		is_deeply( $resolve->( 'secret/lab/openbao/vault/seal/handoff' => { data => { share1 => 'CIPHERTEXT' } } ), [],
+			'takes no plain keys beside a handoff record' );
+		is_deeply( $resolve->( 'secret/lab/openbao/vault/seal/handoff' => 'denied' ), [], 'nor when the check is denied' );
+		is_deeply( $resolve->( 'secret/lab/openbao/vault/seal/handoff' => 'failed' ), [], 'nor when the check does not finish' );
+		is( scalar @{ $resolve->() }, 2, 'takes the plain keys when no handoff record is there' );
+	};
+}
 
 subtest '_resolve_seal_keys returns nothing when every source is empty' => sub {
 	my $self = build_self( vault => MockVault->new( fail => 1 ) );

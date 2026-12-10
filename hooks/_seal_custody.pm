@@ -155,6 +155,18 @@ sub safe_path {
 }
 # }}}
 
+# retire_command - the safe command that moves an old seal copy aside {{{
+# safe move -d keeps every version at the new path, so retiring a copy
+# never loses what may be the only shares of a cluster. $target is the
+# deploying vault's safe target.
+sub retire_command {
+	my ($target, $path) = @_;
+	$target = '<deploying-vault-target>' unless defined($target) && length($target);
+	my $moved = safe_path($path);
+	return "safe -T $target move -d $moved $moved-retired";
+}
+# }}}
+
 sub seal_threshold {
 	my ($threshold) = @_;
 	return defined($threshold) ? 0 + $threshold : $DEFAULT_THRESHOLD;

@@ -208,11 +208,8 @@ sub _deploying_vault_ready {
 		push @held, $path if $exists;
 	}
 	if (@held) {
-		my $target = ( eval { $provider->name } // '' ) || '<deploying-vault-target>';
-		my @moves  = map {
-			my $moved = Genesis::Hook::Openbao::SealCustody::safe_path($_);
-			"#G{safe -T $target move -d $moved $moved-retired}"
-		} @held;
+		my $target = eval { $provider->name };
+		my @moves  = map { '#G{' . Genesis::Hook::Openbao::SealCustody::retire_command( $target, $_ ) . '}' } @held;
 		return $self->_refuse(
 			"the deploying vault at #M{$url} already holds " . join( ' and ', map {"#C{$_}"} @held )
 			. ". Those may be the only shares of a cluster that still exists, so init will not replace them or make "

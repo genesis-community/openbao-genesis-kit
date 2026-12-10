@@ -160,6 +160,40 @@ sub perform {
 	) if @{ $report->{bad} };
 
 	if (@$keys) {
+		# A handoff record beside the plain copy means one of them belongs
+		# to an earlier cluster. A sealed node reports no cluster_id, and its
+		# threshold and share count can rule a copy out but never in, so the
+		# kit cannot tell which is this cluster's. The plain keys then go to
+		# no one, since the unseal after the deploy would send them to this
+		# cluster before any holder is asked, and the holders or an operator
+		# unseal it. A check that does not finish may hide a record.
+		my $handoff = $base . 'vault/seal/handoff';
+		my ($beside, $beside_failed) = Genesis::Hook::Openbao::SealCustody::secret_exists($service, $handoff);
+		unless (defined $beside) {
+			info(
+				'[[  - #Yr{#@{!} warning} >>the kit could not check for a handoff record at %s, because %s. A record '.
+				'there would mean the keys at %s belong to an earlier cluster, so it hands none of them to the unseal '.
+				'after deployment',
+				$handoff, $beside_failed eq 'denied' ? 'the vault denied the read' : 'the check did not finish', $path
+			);
+			return $self->done(1);
+		}
+		if ($beside) {
+			my $target = eval { $service->name };
+			info(
+				'[[  - #Yr{#@{!} warning} >>the deploying vault holds unseal keys at %s and also a handoff record at %s. '.
+				'One of them belongs to an earlier cluster, and the kit cannot tell which, so it hands no keys to the '.
+				'unseal after deployment, and the seal holders or an operator unseal the cluster',
+				$path, $handoff
+			);
+			info(
+				'[[  - >>retire the earlier cluster\'s copy, keeping every version, with #G{%s} or #G{%s}',
+				Genesis::Hook::Openbao::SealCustody::retire_command($target, $path),
+				Genesis::Hook::Openbao::SealCustody::retire_command($target, $handoff)
+			);
+			return $self->done(1);
+		}
+
 		# An initialized cluster must be able to open with this copy alone,
 		# so it has to hold at least the cluster's threshold of keys.
 		if ($state eq 'initialized') {

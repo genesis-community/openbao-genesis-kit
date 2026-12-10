@@ -1140,4 +1140,48 @@ subtest 'pre-deploy says when it could not compare with the cluster copy' => sub
 	like( $r->{text}, qr/could not compare/, 'says the comparison did not happen' );
 };
 
+# --- pre-deploy: a plain copy beside a handoff record goes to no one --------------
+
+# One of the two belongs to an earlier cluster, and a sealed node cannot
+# say which, so pre-deploy hands no plain key to the unseal after the
+# deploy, which would send them to this cluster before any holder is asked.
+my @PLAIN = map { share($_) } qw/PLAINONE PLAINTWO PLAINTHREE/;
+my %PLAIN = ( key1 => $PLAIN[0], key2 => $PLAIN[1], key3 => $PLAIN[2] );
+
+subtest 'pre-deploy hands on no plain keys when a handoff record is also there' => sub {
+	for my $case ( [ initialized => { '10.0.20.5' => $OPEN } ], [ sealed => { '10.0.20.5' => $SEALED } ], [ fresh => { '10.0.20.5' => $FRESH } ] ) {
+		my ( $state, $health ) = @$case;
+		my $r = predeploy_cluster( label => "beside-$state", health => $health, data => {%PLAIN}, handoff => 1 );
+		is( $r->{rc}, 1, "goes ahead, since the holders may hold this cluster's shares ($state)" );
+		ok( !-e $r->{file}, "writes no key file ($state)" );
+		like( $r->{text}, qr/earlier cluster/, "says one copy belongs to an earlier cluster ($state)" );
+		like( $r->{text}, qr{safe -T mgmt-vault move -d secret/lab/openbao/vault/seal/keys secret/lab/openbao/vault/seal/keys-retired},
+			"names the move that retires the plain copy ($state)" );
+		like( $r->{text}, qr{safe -T mgmt-vault move -d secret/lab/openbao/vault/seal/handoff secret/lab/openbao/vault/seal/handoff-retired},
+			"names the move that retires the handoff record ($state)" );
+		ok( no_value_or_digest( $r->{text}, @PLAIN ), "prints no value and no digest of one ($state)" );
+	}
+};
+
+subtest 'pre-deploy hands on no plain keys when the handoff check does not finish' => sub {
+	my $r = predeploy_cluster( label => 'beside-denied', health => { '10.0.20.5' => $OPEN }, data => {%PLAIN}, deny_handoff => 1 );
+	ok( !-e $r->{file}, 'writes no key file' );
+	like( $r->{text}, qr/could not check/, 'says the check did not finish' );
+};
+
+for my $kind (@VAULT_KINDS) {
+	my ( $what, $class ) = @$kind;
+	subtest "pre-deploy hands on no plain keys beside a handoff record through safe ($what)" => sub {
+		my $r = predeploy_cluster( label => "real-beside-$class", health => { '10.0.20.5' => $OPEN },
+			service => real_vault( $class, $KEYS => { data => {%PLAIN} }, $HANDOFF => { data => { share1 => 'CIPHERTEXT' } } ) );
+		FakeSafe::stop();
+		is( $r->{rc}, 1, 'goes ahead' );
+		ok( !-e $r->{file}, 'writes no key file' );
+		$r = predeploy_cluster( label => "real-alone-$class", health => { '10.0.20.5' => $OPEN },
+			service => real_vault( $class, $KEYS => { data => {%PLAIN} } ) );
+		FakeSafe::stop();
+		is( read_file( $r->{file} ), join( "\n", @PLAIN ), 'still hands on a plain copy that is alone' );
+	};
+}
+
 done_testing;

@@ -194,6 +194,8 @@ That test is wider than the one Genesis uses, so a match makes the hooks skip a 
 
 Setting `OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes` overrides each of these refusals, and the keys then have to be entered by hand at every unseal.
 
+When the deploying vault holds both the copy at `<secrets_base>vault/seal/keys` and a handoff record at `<secrets_base>vault/seal/handoff`, one of them belongs to an earlier cluster. A sealed node reports no `cluster_id`, and its threshold and share count can rule a copy out but never in, so the kit cannot tell which copy is this cluster's. Neither pre-deploy nor `do unseal` takes a key from the plain copy then, and the same holds when the check for a handoff record does not finish. The deploy goes ahead, the seal holders or an operator unseal the cluster, and both hooks print the `safe move -d` commands that retire either copy while keeping every version.
+
 ### Holder mode
 
 With `seal_holders` set, init does not call `safe init`. It sends the node's `sys/init` the holders' public keys, and OpenBAO returns each share already encrypted to its holder's key, so no plain share exists anywhere. The kit writes the encrypted shares to the deploying vault at `<secrets_base>vault/seal/handoff`, as `share1` through `shareN` next to `holder1` through `holderN`, `fingerprint1` through `fingerprintN`, `threshold`, `shares`, and `initialized_at`. The root token goes to the `safe` target. If the deploying vault cannot keep the shares, or `safe` cannot keep the token, init prints that copy once and exits non-zero.

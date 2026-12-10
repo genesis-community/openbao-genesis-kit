@@ -535,12 +535,45 @@ sub _load_backup_seal_keys {
 	}
 
 	my $keys = Genesis::Hook::Openbao::SealCustody::seal_key_values($data);
+	return [] if @$keys && !$self->_plain_copy_is_alone($vault, $path);
 	if (@$keys) {
 		info("  #G{+} Found " . scalar(@$keys) . " backup seal key(s) at #C{$path}");
 	} else {
 		info("No usable backup seal keys found at #C{$path}");
 	}
 	return $keys;
+}
+# }}}
+
+# _plain_copy_is_alone - whether no handoff record sits beside the plain copy {{{
+# A holder-mode handoff record beside the plain copy means one of the two
+# belongs to an earlier cluster, and the unseal would send that cluster's
+# shares to this one. A sealed node reports no cluster_id, and its threshold
+# and share count can rule a copy out but never in, so the kit cannot tell
+# which copy is this cluster's and takes neither. A check that does not
+# finish may hide a record, so it counts as one. Returns 1 when the plain
+# copy is alone, else 0 after saying why.
+sub _plain_copy_is_alone {
+	my ($self, $vault, $path) = @_;
+	my $handoff = eval { $self->env->secrets_base() . 'vault/seal/handoff' };
+	my ($beside, $failed) = defined($handoff)
+		? Genesis::Hook::Openbao::SealCustody::secret_exists($vault, $handoff)
+		: (undef, 'failed');
+	return 1 if defined($beside) && !$beside;
+
+	unless (defined $beside) {
+		info("#Y{!} Found backup seal keys at #C{%s}, but could not check for a handoff record at #C{%s}, because %s.",
+			$path, $handoff // 'vault/seal/handoff', $failed eq 'denied' ? 'the vault denied the read' : 'the check did not finish');
+		info("A record there would mean these keys belong to an earlier cluster, so the kit uses none of them.");
+		return 0;
+	}
+	my $target = eval { $vault->name };
+	info("#Y{!} The deploying vault holds both backup seal keys at #C{%s} and a handoff record at #C{%s}. "
+		. "One of them belongs to an earlier cluster, and the kit cannot tell which, so it uses neither.", $path, $handoff);
+	info("Retire the earlier cluster's copy, keeping every version, with #G{%s} or #G{%s}.",
+		Genesis::Hook::Openbao::SealCustody::retire_command($target, $path),
+		Genesis::Hook::Openbao::SealCustody::retire_command($target, $handoff));
+	return 0;
 }
 # }}}
 
