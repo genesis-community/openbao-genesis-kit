@@ -51,8 +51,9 @@ sub perform {
 	);
 
 	if (!$status_out) {
-		# Target may be stale (IP changed after delete/redeploy).
-		# _auto_init_if_needed will discover nodes via BOSH.
+		# The env may have no safe target yet, or a stale one (IP changed
+		# after delete/redeploy). _auto_init_if_needed asks the nodes
+		# themselves, which BOSH lists.
 		info("Could not reach OpenBAO at current target");
 	} elsif ($status_out =~ /"initialized"\s*:\s*false/) {
 		info("OpenBAO is #Y{uninitialized}");
@@ -74,8 +75,10 @@ sub perform {
 		$self->_unseal_all_nodes($self->_predeploy_seal_keys);
 	}
 
-	# Check if this is the first deployment and auto-initialize if needed
-	$self->_auto_init_if_needed();
+	# Check if this is the first deployment and auto-initialize if needed.
+	# A fresh cluster left uninitialized fails the deploy, so the operator
+	# learns of it from the exit code and not only from a line of output.
+	$self->_auto_init_if_needed() or return $self->done(0);
 
 	# Setup doomsday approle if vault is initialized and unsealed
 	$self->_setup_doomsday_approle();
@@ -88,6 +91,7 @@ sub perform {
 	return $self->done(1);
 }
 
+# }}}
 sub _show_manual_instructions {
 	info(
 		"\nUnable to automatically unseal OpenBAO.".
@@ -445,16 +449,72 @@ sub _ensure_target {
 	};
 }
 
+# _node_initialized - whether one node says it is initialized {{{
+# Asks the node's own unauthenticated sys/init, as init does. Returns 1 or
+# 0, or undef when the node does not answer.
+sub _node_initialized {
+	my ($self, $ip) = @_;
+	my @curl = ('curl', '-sk');
+	push @curl, split(' ', $ENV{CURLOPTS}) if $ENV{CURLOPTS};
+	push @curl, ('-m', $ENV{TIMEOUT} // 3, "https://$ip/v1/sys/init");
+	my ($out, $rc) = run({ stderr => 0 }, @curl);
+	return undef unless $rc == 0 && $out;
+	my $answer = eval { JSON::PP::decode_json($out) };
+	return undef unless ref($answer) eq 'HASH' && exists $answer->{initialized};
+	return $answer->{initialized} ? 1 : 0;
+}
+
+# }}}
+
+# _cluster_fresh - whether no node of the cluster is initialized {{{
+# Followers of a new Raft cluster report themselves uninitialized until
+# the leader is unsealed and they join it, so one uninitialized node says
+# nothing about the rest. The cluster is fresh only when every node answers
+# that it is not initialized, the rule init itself applies. Returns 1 for
+# fresh, 0 when any node is initialized, and undef when it cannot tell,
+# because BOSH lists no nodes or a node has no IP or does not answer.
+sub _cluster_fresh {
+	my ($self) = @_;
+	my $ips = $self->_node_ips or return undef;
+	my ($initialized, $unknown) = (0, 0);
+	for my $ip (@$ips) {
+		my $answer = $ip ? $self->_node_initialized($ip) : undef;
+		if    (!defined $answer) { $unknown++ }
+		elsif ($answer)          { $initialized++ }
+	}
+	return 0 if $initialized;
+	return undef if $unknown;
+	return 1;
+}
+
+# }}}
+
+# _auto_init_if_needed - initialize a new cluster after its first deploy {{{
+# Returns false only when the cluster is fresh and still uninitialized
+# after this, which fails the deploy. Every other outcome, including one
+# it cannot see into, returns true, after a warning where one is due.
 sub _auto_init_if_needed {
 	my ($self) = @_;
 
 	# Check if vault is initialized (target is already established by _ensure_target)
-	my ($status_out, $status_rc) = run({ stderr => 0 },
+	my ($status_out) = run({ stderr => 0 },
 		'safe', '-T', $ENV{GENESIS_ENVIRONMENT}, 'vault', 'status'
 	);
+	my $uninitialized = ($status_out // '') =~ /Initialized\s+false/;
 
-	# Parse status to check if initialized
-	if ($status_out =~ /Initialized\s+false/) {
+	# With no answer through safe, which is the case for any fresh env
+	# whose nodes safe has no target for yet, ask the nodes themselves.
+	unless ($status_out) {
+		my $fresh = $self->_cluster_fresh;
+		unless (defined($fresh)) {
+			info("#Y{!} Could not tell whether OpenBAO is initialized: BOSH listed no nodes, or a node did not answer.");
+			info("If this is its first deploy, initialize it with: #G{genesis %s do init}", $ENV{GENESIS_ENVIRONMENT});
+			return 1;
+		}
+		$uninitialized = $fresh;
+	}
+
+	if ($uninitialized) {
 		info("");
 		info("Detected #Y{uninitialized OpenBAO} - running automatic initialization...");
 
@@ -475,9 +535,17 @@ sub _auto_init_if_needed {
 		# that a second init is refused, so a failure is never a reason to
 		# initialize again, and any shares init kept still open the nodes.
 		if (!$init_rc && !$init_hook->{initialized}) {
+			# A cluster that is still fresh cannot store anything, though
+			# BOSH deployed it. When a node is initialized, this may be a
+			# follower that has not joined yet, so it is only a warning.
+			if ($self->_cluster_fresh) {
+				info("#R{ERROR:} OpenBAO is deployed but not initialized, because init did not run, as described above.");
+				info("No node can serve requests until it is. Fix what init reported, then run: #G{genesis %s do init}", $ENV{GENESIS_ENVIRONMENT});
+				return 0;
+			}
 			info("#R{ERROR:} Automatic initialization failed");
 			info("You can initialize manually with: #G{genesis %s do init}", $ENV{GENESIS_ENVIRONMENT});
-			return;
+			return 1;
 		}
 
 		if ($init_rc) {
@@ -485,7 +553,7 @@ sub _auto_init_if_needed {
 		} else {
 			info("#Y{!} OpenBAO is initialized, but init reported a problem after that, as described above.");
 			# The recovery init printed is the only one; unseal cannot help.
-			return if $init_hook->{answer_lost};
+			return 1 if $init_hook->{answer_lost};
 		}
 
 		# Init keeps the shares it made in memory, and nothing reads them back
@@ -501,6 +569,7 @@ sub _auto_init_if_needed {
 			info("Unseal it with: #G{genesis %s do unseal}", $ENV{GENESIS_ENVIRONMENT});
 		}
 	}
+	return 1;
 }
 # }}}
 

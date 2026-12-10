@@ -177,7 +177,7 @@ sub drive_auto_init {
 		my $opts = ( ref( $_[0] ) eq 'HASH' ) ? shift : {};
 		my $cmd  = join( ' ', @_ );
 		push @cmds, $cmd;
-		return ( "Initialized    false\nSealed    true", 2 ) if $cmd =~ /vault status$/;
+		return ( "Initialized    false\nSealed    true", 1, "!! exit status 2\n" ) if $cmd =~ /vault status$/;
 		return ( '', 1 );
 	};
 
