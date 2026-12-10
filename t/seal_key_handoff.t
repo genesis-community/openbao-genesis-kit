@@ -439,6 +439,7 @@ subtest 'pre-deploy reads nothing from a load balancer in front of this cluster'
 #   service  a deploying vault to use in place of the MockService
 #   env      the class of the environment, default MockPreEnv
 #   exodus_vault  the vault a RealExodusEnv reads its exodus record from
+#   target_vault  a vault to use as the env-name safe target
 sub predeploy_cluster {
 	my (%o) = @_;
 	no strict 'refs';
@@ -448,7 +449,7 @@ sub predeploy_cluster {
 	local $ENV{GENESIS_PREDEPLOY_DATAFILE} = $file;
 	# target is the safe target named after the environment: its URL, what
 	# it holds at secret/vault/seal/keys, and how a read of that goes.
-	my @targets = $o{target} ? ( MockService->new( %{ $o{target} } ) ) : ();
+	my @targets = $o{target_vault} ? ( $o{target_vault} ) : $o{target} ? ( MockService->new( %{ $o{target} } ) ) : ();
 	local *Service::Vault::find_by_target = sub { return @targets };
 	my %health = %{ $o{health} // {} };
 	# sys/seal-status answers on every initialized node, with the threshold
@@ -931,6 +932,29 @@ for my $kind (@VAULT_KINDS) {
 		is( $r->{rc}, 0, 'refuses' );
 		like( $r->{text}, qr{could not read /?secret/lab/openbao/vault/seal/handoff}, 'names the handoff record' );
 		unlike( $r->{text}, qr/holds neither/, 'never says the record is missing' );
+	};
+
+	subtest "pre-deploy tells a refused read of the in-cluster copy from an empty one ($what)" => sub {
+		my $in_cluster = sub {
+			my ( $label, $answer ) = @_;
+			FakeSafe::start( defined($answer) ? ( 'secret/vault/seal/keys' => $answer ) : () );
+			my $r = predeploy_cluster( label => "real-target-$label-$class", health => { '10.0.20.5' => $OPEN },
+				target_vault => bless( { url => 'https://10.0.20.5', name => 'lab-openbao' }, $class ) );
+			FakeSafe::stop();
+			return $r;
+		};
+		my $r = $in_cluster->( 'denied', 'denied' );
+		is( $r->{rc}, 0, 'refuses' );
+		like( $r->{text}, qr{could not read secret/vault/seal/keys through}, 'says the in-cluster read failed' );
+		unlike( $r->{text}, qr/nothing to copy/, 'never says the cluster holds nothing' );
+		unlike( $r->{text}, qr/403|Errors|permission/, 'never echoes what safe said' );
+		$r = $in_cluster->( 'failed', 'failed' );
+		like( $r->{text}, qr{could not read secret/vault/seal/keys through}, 'says so for a read that did not finish' );
+		$r = $in_cluster->( 'absent', undef );
+		like( $r->{text}, qr/nothing to copy/, 'says an empty cluster copy holds nothing' );
+		$r = $in_cluster->( 'present', { data => { key1 => share('INONE'), key2 => share('INTWO'), key3 => share('INTHREE') } } );
+		like( $r->{text}, qr/get --keys/, 'gives the copy command for a copy that is there' );
+		ok( no_value_or_digest( $r->{text}, map { share($_) } qw/INONE INTWO INTHREE/ ), 'prints no value and no digest of one' );
 	};
 
 	subtest "pre-deploy still finds a missing copy missing, and a copy that is there ($what)" => sub {
