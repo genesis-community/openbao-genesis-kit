@@ -395,8 +395,33 @@ package InitOldVault {
 }
 package main;
 
-my $DEST = 'secret/lab/openbao/vault/seal/keys';
+my $DEST    = 'secret/lab/openbao/vault/seal/keys';
+my $HANDOFF = 'secret/lab/openbao/vault/seal/handoff';
 for my $class (qw/InitRealVault InitOldVault/) {
+	for my $case ( [ 'default', $HANDOFF, undef ], [ 'holder', $DEST, 1 ] ) {
+		my ( $mode, $other, $holder ) = @$case;
+		for my $answer (qw/denied failed/) {
+			subtest "$mode mode refuses when the check of the other mode's copy is $answer ($class)" => sub {
+				FakeSafe::start( $other => $answer );
+				my $r = drive( ( $holder ? ( params => holder_params(), allow_prompts => 0 ) : () ),
+					provider => bless( { url => 'https://10.0.0.5:8200', name => 'mgmt-vault' }, $class ) );
+				FakeSafe::stop();
+				is( scalar( init_calls($r) ), 0, 'never calls init' );
+				is( $r->{result}, 0, 'fails' );
+				ok( ( grep { /could not check/ && /\Q$other\E/ } @{ $r->{messages} } ), 'says which check did not finish' )
+					or diag join( "\n", @{ $r->{messages} } );
+			};
+		}
+		subtest "$mode mode refuses the other mode's copy through safe ($class)" => sub {
+			FakeSafe::start( $other => { data => { key1 => 'OLD' } } );
+			my $r = drive( ( $holder ? ( params => holder_params(), allow_prompts => 0 ) : () ),
+				provider => bless( { url => 'https://10.0.0.5:8200', name => 'mgmt-vault' }, $class ) );
+			FakeSafe::stop();
+			is( $r->{result}, 0, 'fails' );
+			ok( ( grep { /already holds/ && /\Q$other\E/ } @{ $r->{messages} } ), 'says the old copy is there' );
+		};
+	}
+
 	for my $case ( [ denied => 'denied' ], [ failed => 'failed' ] ) {
 		my ( $label, $answer ) = @$case;
 		subtest "init refuses when the check for an old copy is $label ($class)" => sub {
@@ -613,7 +638,8 @@ subtest 'holder mode writes the ciphertexts and the holder record to vault/seal/
 subtest 'holder mode writes nothing to vault/seal/keys in either vault' => sub {
 	my $r = drive( params => holder_params(), allow_prompts => 0 );
 	ok( !exists $r->{provider}{store}{'secret/lab/openbao/vault/seal/keys'}, 'no plain share copy in the deploying vault' );
-	ok( !( grep { join( ' ', @{ $_->{args} } ) =~ m{vault/seal/keys} && $_->{op} ne 'has' } @{ $r->{provider}{calls} } ), 'no deploying-vault call touches vault/seal/keys' );
+	my @touches = grep { join( ' ', @{ $_->{args} } ) =~ m{vault/seal/keys} && $_->{op} ne 'has' } @{ $r->{provider}{calls} };
+	is_deeply( [ map { $_->{args}[0] } @touches ], ['exists'], 'the only deploying-vault call on vault/seal/keys checks that it is empty' );
 	ok( !( grep { $_->{cmd} =~ m{vault/seal} } @{ $r->{calls} } ), 'no command names a vault/seal path on the cluster' );
 	ok( !$r->{self}{seal_keys}, 'keeps no plain share in memory' );
 };
@@ -643,11 +669,56 @@ subtest 'holder mode with a terminal stops asking when a holder enters nothing' 
 };
 
 subtest 'holder mode refuses when a handoff record already exists' => sub {
-	my $p = MockProvider->new;
+	my $p = MockProvider->new( name => 'mgmt-vault' );
 	$p->{store}{'secret/lab/openbao/vault/seal/handoff'} = { share1 => 'OLDCIPHER' };
 	my $r = drive( params => holder_params(), provider => $p, allow_prompts => 0 );
 	is( scalar( sys_init_calls($r) ), 0, 'never calls sys/init' );
 	is( $r->{result}, 0, 'fails' );
+	ok( ( grep { index( $_, 'safe -T mgmt-vault move -d secret/lab/openbao/vault/seal/handoff secret/lab/openbao/vault/seal/handoff-retired' ) >= 0 } @{ $r->{messages} } ),
+		'names the command that moves the old record aside' );
+};
+
+# A copy in the other mode's place belongs to an earlier cluster just as
+# much, and the unseal hook would read it for the new one. Each mode
+# therefore refuses when either place holds anything.
+subtest 'holder mode refuses when a plain copy from an earlier cluster exists' => sub {
+	my $p = MockProvider->new( name => 'mgmt-vault' );
+	$p->{store}{'secret/lab/openbao/vault/seal/keys'} = { key1 => 'OLDSHARE' };
+	my $r = drive( params => holder_params(), provider => $p, allow_prompts => 0 );
+	is( scalar( sys_init_calls($r) ), 0, 'never calls sys/init' );
+	is( $r->{result}, 0, 'fails' );
+	ok( !exists $p->{store}{'secret/lab/openbao/vault/seal/handoff'}, 'stores no handoff record beside the old copy' );
+	is_deeply( $p->{store}{'secret/lab/openbao/vault/seal/keys'}, { key1 => 'OLDSHARE' }, 'leaves the old copy alone' );
+	ok( ( grep { /already holds/ } @{ $r->{messages} } ), 'says the old copy is there' );
+	ok( ( grep { index( $_, 'safe -T mgmt-vault move -d secret/lab/openbao/vault/seal/keys secret/lab/openbao/vault/seal/keys-retired' ) >= 0 } @{ $r->{messages} } ),
+		'names the command that moves the old copy aside, keeping every version' );
+};
+
+subtest 'default mode refuses when a handoff record from an earlier cluster exists' => sub {
+	my $p = MockProvider->new( name => 'mgmt-vault' );
+	$p->{store}{'secret/lab/openbao/vault/seal/handoff'} = { share1 => 'OLDCIPHER', threshold => 2 };
+	my $r = drive( provider => $p );
+	is( scalar( init_calls($r) ), 0, 'never calls init' );
+	is( $r->{result}, 0, 'fails' );
+	ok( !exists $p->{store}{'secret/lab/openbao/vault/seal/keys'}, 'stores no shares beside the old record' );
+	ok( ( grep { /already holds/ } @{ $r->{messages} } ), 'says the old record is there' );
+	ok( ( grep { index( $_, 'safe -T mgmt-vault move -d secret/lab/openbao/vault/seal/handoff secret/lab/openbao/vault/seal/handoff-retired' ) >= 0 } @{ $r->{messages} } ),
+		'names the command that moves the old record aside' );
+};
+
+subtest 'init names every old copy it finds' => sub {
+	for my $params ( undef, holder_params() ) {
+		my $mode = $params ? 'holder' : 'default';
+		my $p    = MockProvider->new( name => 'mgmt-vault' );
+		$p->{store}{'secret/lab/openbao/vault/seal/keys'}    = { key1   => 'OLDSHARE' };
+		$p->{store}{'secret/lab/openbao/vault/seal/handoff'} = { share1 => 'OLDCIPHER' };
+		my $r = drive( ( $params ? ( params => $params ) : () ), provider => $p, allow_prompts => 0 );
+		is( $r->{result}, 0, "fails ($mode mode)" );
+		for my $leaf (qw/keys handoff/) {
+			ok( ( grep { index( $_, "move -d secret/lab/openbao/vault/seal/$leaf secret/lab/openbao/vault/seal/$leaf-retired" ) >= 0 } @{ $r->{messages} } ),
+				"names the move for $leaf ($mode mode)" );
+		}
+	}
 };
 
 subtest 'holder mode refuses before sys/init when the deploying vault is not ready' => sub {

@@ -153,9 +153,10 @@ sub _health_at {
 
 # _deploying_vault_ready - prove the deploying vault can keep the shares {{{
 # It must resolve to an address that is not this cluster, report itself
-# initialized, unsealed, and authenticated, hold nothing at $dest yet, and
-# accept a write under <secrets_base>vault/seal/. The address test comes
-# first, so no probe is ever written into this cluster. When the kit cannot
+# initialized, unsealed, and authenticated, hold nothing at $dest or at the
+# other mode's seal path yet, and accept a write under
+# <secrets_base>vault/seal/. The address test comes first, so no probe is
+# ever written into this cluster. When the kit cannot
 # tell whether the deploying vault is this cluster, init refuses, because
 # the safe side for init is to make no share at all. Returns the provider,
 # or undef after explaining the refusal.
@@ -187,23 +188,39 @@ sub _deploying_vault_ready {
 	return $self->_refuse("the deploying vault at #M{$url} is not ready ($status).")
 		unless $status eq 'ok';
 
-	# A check that did not finish may hide a copy that is there, so it
-	# refuses as a copy would.  Service::Vault's has() reads a failed check
-	# as nothing stored in Genesis 3.2.0, so SealCustody checks instead.
-	my ( $exists, $failed ) = Genesis::Hook::Openbao::SealCustody::secret_exists( $provider, $dest );
-	return $self->_refuse(
-		"could not check #C{$dest} in the deploying vault at #M{$url}, because "
-		. ( $failed eq 'denied' ? 'the vault denied the read' : 'the check did not finish' )
-		. ". It may already hold the shares of a cluster that still exists, so init will not write there. Run init "
-		. "with a token that can read #C{$dest}, or check that the vault answers."
-	) unless defined $exists;
-	my $moved  = Genesis::Hook::Openbao::SealCustody::safe_path($dest);
-	my $target = ( eval { $provider->name } // '' ) || '<deploying-vault-target>';
-	return $self->_refuse(
-		"the deploying vault at #M{$url} already holds #C{$dest}. Those may be the only shares of a cluster that "
-		. "still exists, so init will not replace them. If that cluster is gone for good, move the old copy aside first "
-		. "with #G{safe -T $target move -d $moved $moved-retired}, keeping every version."
-	) if $exists;
+	# Either mode's copy belongs to an earlier cluster, and the unseal hook
+	# reads the plain copy first, so a copy at the other mode's path stops
+	# init as surely as one at its own. A check that did not finish may
+	# hide a copy that is there, so it refuses as a copy would.
+	# Service::Vault's has() reads a failed check as nothing stored in
+	# Genesis 3.2.0, so SealCustody checks instead.
+	my $base  = $self->env->secrets_base();
+	my @paths = ( $dest, grep { $_ ne $dest } map { $base . "vault/seal/$_" } qw/keys handoff/ );
+	my @held;
+	for my $path (@paths) {
+		my ( $exists, $failed ) = Genesis::Hook::Openbao::SealCustody::secret_exists( $provider, $path );
+		return $self->_refuse(
+			"could not check #C{$path} in the deploying vault at #M{$url}, because "
+			. ( $failed eq 'denied' ? 'the vault denied the read' : 'the check did not finish' )
+			. ". It may already hold the shares of a cluster that still exists, so init will not write any. Run init "
+			. "with a token that can read #C{$path}, or check that the vault answers."
+		) unless defined $exists;
+		push @held, $path if $exists;
+	}
+	if (@held) {
+		my $target = ( eval { $provider->name } // '' ) || '<deploying-vault-target>';
+		my @moves  = map {
+			my $moved = Genesis::Hook::Openbao::SealCustody::safe_path($_);
+			"#G{safe -T $target move -d $moved $moved-retired}"
+		} @held;
+		return $self->_refuse(
+			"the deploying vault at #M{$url} already holds " . join( ' and ', map {"#C{$_}"} @held )
+			. ". Those may be the only shares of a cluster that still exists, so init will not replace them or make "
+			. "new ones beside them. If that cluster is gone for good, move "
+			. ( @held > 1 ? 'each old copy' : 'the old copy' ) . " aside first with " . join( ' and ', @moves )
+			. ", keeping every version."
+		);
+	}
 
 	my $probe = $self->env->secrets_base() . 'vault/seal/init-preflight';
 	my $wrote = eval {
