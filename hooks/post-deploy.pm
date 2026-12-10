@@ -443,13 +443,20 @@ sub _auto_init_if_needed {
 
 		my $init_rc = $init_hook->perform();
 
-		unless ($init_rc) {
+		# Init sets initialized once the cluster holds its new shares. After
+		# that a second init is refused, so a failure is never a reason to
+		# initialize again, and any shares init kept still open the nodes.
+		if (!$init_rc && !$init_hook->{initialized}) {
 			info("#R{ERROR:} Automatic initialization failed");
 			info("You can initialize manually with: #G{genesis %s do init}", $ENV{GENESIS_ENVIRONMENT});
 			return;
 		}
 
-		info("#G{#@{+} OpenBAO initialized successfully!}");
+		if ($init_rc) {
+			info("#G{#@{+} OpenBAO initialized successfully!}");
+		} else {
+			info("#Y{!} OpenBAO is initialized, but init reported a problem after that, as described above.");
+		}
 
 		# Init keeps the shares it made in memory, and nothing reads them back
 		# from the cluster, which never holds a copy.

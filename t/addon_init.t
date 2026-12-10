@@ -365,6 +365,7 @@ subtest 'shares are stored even when safe init exits non-zero after initializing
 		\@SHARES, 'the shares safe returned reach the deploying vault'
 	);
 	is( $r->{result}, 0, 'still reports failure, because the cluster may not be unsealed or mounted' );
+	ok( $r->{self}{initialized}, 'tells post-deploy that the cluster is initialized' );
 	no_secret_in( 'nothing printed or logged holds a secret', $r->{printed}, @{ $r->{messages} } );
 };
 

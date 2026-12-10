@@ -214,6 +214,9 @@ sub _init_default {
 	}
 	my $root = ref($result) eq 'HASH' ? $result->{root_token} : undef;
 
+	# From here on the cluster is initialized, and a second init is refused.
+	$self->{initialized} = 1;
+
 	unless ( $self->_store_shares( $provider, $dest, \@shares ) ) {
 		$self->_print_shares_once( \@shares );
 		return $self->done(0);
@@ -280,6 +283,9 @@ sub _init_holders {
 		info( "  Check whether the node is now initialized with #G{curl -sk https://%s/v1/sys/init} before trying again.", $ip );
 		return $self->done(0);
 	}
+
+	# From here on the cluster is initialized, and a second init is refused.
+	$self->{initialized} = 1;
 
 	# safe keeps the root token in its target, as safe init does. The token
 	# goes on stdin, and safe stores it without needing the cluster unsealed.
