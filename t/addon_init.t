@@ -27,6 +27,7 @@ require "$FindBin::Bin/../hooks/addon-init~i.pm";
 
 my @SHARES = map {"FAKESHARE${_}AAAA"} 1 .. 5;
 my $ROOT   = 'FAKEROOTTOKENBBBB';
+my @CIPHERS = map {"FAKECIPHER${_}CCCC"} 1 .. 3;
 
 # --- mocks -------------------------------------------------------------------
 
@@ -126,11 +127,23 @@ sub drive {
 		}
 		return ( '', 0, '' ) if $cmd =~ /^safe target /;
 		return ( $init_out, $o{init_rc} // 0, '' ) if $cmd =~ /^safe -T \S+ init\b/;
+		if ( $cmd =~ m{-X PUT .*https://[\d.]+/v1/sys/init$} ) {
+			my $answer = exists $o{sys_init_out}
+				? $o{sys_init_out}
+				: JSON::PP->new->encode( { keys => [@CIPHERS], keys_base64 => [@CIPHERS], root_token => $ROOT } );
+			return ( $answer, $o{sys_init_rc} // 0, '' );
+		}
+		return ( '', $o{auth_rc} // 0, '' ) if $cmd =~ /^safe -T \S+ auth token$/;
 		return ( '', 0, '' );
 	};
 
+	my ( @prompts, @unsealed_with );
+	my @answers = @{ $o{answers} // [] };
+	local *Genesis::Hook::Addon::Openbao::Init::_prompt_share = sub { push @prompts, $_[1]; return shift @answers };
+	local *Genesis::Hook::Addon::Openbao::Init::_unseal_with = sub { push @unsealed_with, $_[1]; return $o{unseal_rc} // 1 };
+
 	my $env  = MockEnv->new( params => $o{params} // {} );
-	my $self = bless { env => $env }, 'Genesis::Hook::Addon::Openbao::Init';
+	my $self = bless { env => $env, ( exists $o{allow_prompts} ? ( allow_prompts => $o{allow_prompts} ) : () ) }, 'Genesis::Hook::Addon::Openbao::Init';
 	local *Genesis::Hook::Addon::Openbao::Init::vault = sub {
 		die "no deploying vault is configured\n" if $o{vault_dies};
 		return $provider;
@@ -151,6 +164,8 @@ sub drive {
 		printed  => $printed // '',
 		provider => $provider,
 		self     => $self,
+		prompts  => \@prompts,
+		unsealed => \@unsealed_with,
 	};
 }
 
@@ -315,6 +330,133 @@ subtest 'shares are stored even when safe init exits non-zero after initializing
 	);
 	is( $r->{result}, 0, 'still reports failure, because the cluster may not be unsealed or mounted' );
 	no_secret_in( 'nothing printed or logged holds a secret', $r->{printed}, @{ $r->{messages} } );
+};
+
+# --- holder mode -----------------------------------------------------------------------
+
+sub holder_params {
+	my (%over) = @_;
+	return {
+		seal_holders => [
+			map { { name => "holder-$_", fingerprint => sprintf( '%040X', $_ ), pgp_public_key => "UFVCTElDS0VZ${_}AA==" } } 1 .. 3
+		],
+		seal_threshold => 2,
+		%over,
+	};
+}
+
+sub sys_init_calls { grep { $_->{cmd} =~ m{-X PUT .*sys/init$} } @{ $_[0]{calls} } }
+
+subtest 'holder mode asks sys/init for PGP-encrypted shares, with the body on stdin' => sub {
+	my $r = drive( params => holder_params(), allow_prompts => 0 );
+	ok( !( grep { $_->{cmd} =~ /^safe -T \S+ init\b/ } @{ $r->{calls} } ), 'makes no safe init call' );
+	my @put = sys_init_calls($r);
+	is( scalar @put, 1, 'sends one sys/init request' );
+	my $body = JSON::PP::decode_json( $put[0]{opts}{stdin} );
+	is( $body->{secret_shares},    3, 'one share per holder' );
+	is( $body->{secret_threshold}, 2, 'the threshold from params' );
+	is_deeply( $body->{pgp_keys}, [ map {"UFVCTElDS0VZ${_}AA=="} 1 .. 3 ], 'the holder keys in holder order' );
+	ok( !( grep { /secret_shares|pgp_keys/ } @{ $put[0]{args} } ), 'the body never goes in argv' );
+	ok( $put[0]{opts}{redact_output}, 'keeps the response out of the trace' );
+	is( $r->{result}, 1, 'reports success once the ciphertexts are stored' );
+};
+
+subtest 'holder mode keeps the root token in the safe target, through stdin' => sub {
+	my $r = drive( params => holder_params(), allow_prompts => 0 );
+	my @auth = grep { $_->{cmd} =~ /^safe -T lab-openbao auth token$/ } @{ $r->{calls} };
+	is( scalar @auth, 1, 'authenticates the target once' );
+	like( $auth[0]{opts}{stdin} // '', qr/^\Q$ROOT\E\n?$/, 'hands the token over on stdin' );
+	no_secret_in( 'no argv element holds the root token', all_argv($r) );
+};
+
+subtest 'holder mode writes the ciphertexts and the holder record to vault/seal/handoff' => sub {
+	my $r = drive( params => holder_params(), allow_prompts => 0 );
+	my $handoff = $r->{provider}{store}{'secret/lab/openbao/vault/seal/handoff'};
+	is_deeply( [ map { $handoff->{"share$_"} } 1 .. 3 ],       \@CIPHERS, 'share1..share3 hold the ciphertexts in holder order' );
+	is_deeply( [ map { $handoff->{"holder$_"} } 1 .. 3 ],      [ map {"holder-$_"} 1 .. 3 ], 'holder1..holder3 name the holders' );
+	is_deeply( [ map { $handoff->{"fingerprint$_"} } 1 .. 3 ], [ map { sprintf( '%040X', $_ ) } 1 .. 3 ], 'fingerprint1..fingerprint3 record the stated keys' );
+	is( $handoff->{threshold}, 2, 'records the threshold' );
+	is( $handoff->{shares},    3, 'records the share count' );
+	like( $handoff->{initialized_at} // '', qr/^\d{4}-\d\d-\d\dT/, 'records when' );
+};
+
+subtest 'holder mode writes nothing to vault/seal/keys in either vault' => sub {
+	my $r = drive( params => holder_params(), allow_prompts => 0 );
+	ok( !exists $r->{provider}{store}{'secret/lab/openbao/vault/seal/keys'}, 'no plain share copy in the deploying vault' );
+	ok( !( grep { join( ' ', @{ $_->{args} } ) =~ m{vault/seal/keys} && $_->{op} ne 'has' } @{ $r->{provider}{calls} } ), 'no deploying-vault call touches vault/seal/keys' );
+	ok( !( grep { $_->{cmd} =~ m{vault/seal} } @{ $r->{calls} } ), 'no command names a vault/seal path on the cluster' );
+	ok( !$r->{self}{seal_keys}, 'keeps no plain share in memory' );
+};
+
+subtest 'holder mode without a terminal leaves the cluster sealed and says what to run' => sub {
+	my $r = drive( params => holder_params(), allow_prompts => 0 );
+	is( scalar @{ $r->{prompts} },  0, 'prompts for nothing' );
+	is( scalar @{ $r->{unsealed} }, 0, 'unseals nothing' );
+	ok( ( grep {/genesis lab-openbao do unseal/} @{ $r->{messages} } ), 'names genesis <env> do unseal' );
+	ok( !$r->{self}{unsealed}, 'does not claim the cluster is open' );
+};
+
+subtest 'holder mode with a terminal asks a quorum of holders and unseals' => sub {
+	my $r = drive( params => holder_params(), allow_prompts => 1, answers => [ 'HOLDERSHAREONE', 'HOLDERSHARETWO' ] );
+	is( scalar @{ $r->{prompts} }, 2, 'asks for the threshold of shares' );
+	is_deeply( $r->{unsealed}, [ [ 'HOLDERSHAREONE', 'HOLDERSHARETWO' ] ], 'hands them to the unseal addon' );
+	ok( $r->{self}{unsealed}, 'records that the cluster is open' );
+	ok( !$r->{self}{seal_keys}, 'keeps no plain share for anyone else' );
+	is( $r->{result}, 1, 'reports success' );
+};
+
+subtest 'holder mode with a terminal stops asking when a holder enters nothing' => sub {
+	my $r = drive( params => holder_params(), allow_prompts => 1, answers => [ 'HOLDERSHAREONE', '' ] );
+	is( scalar @{ $r->{unsealed} }, 0, 'unseals nothing without a quorum' );
+	ok( ( grep {/genesis lab-openbao do unseal/} @{ $r->{messages} } ), 'names genesis <env> do unseal' );
+	is( $r->{result}, 1, 'still reports init itself a success' );
+};
+
+subtest 'holder mode refuses when a handoff record already exists' => sub {
+	my $p = MockProvider->new;
+	$p->{store}{'secret/lab/openbao/vault/seal/handoff'} = { share1 => 'OLDCIPHER' };
+	my $r = drive( params => holder_params(), provider => $p, allow_prompts => 0 );
+	is( scalar( sys_init_calls($r) ), 0, 'never calls sys/init' );
+	is( $r->{result}, 0, 'fails' );
+};
+
+subtest 'holder mode refuses before sys/init when the deploying vault is not ready' => sub {
+	my $r = drive( params => holder_params(), provider => MockProvider->new( status => 'sealed' ), allow_prompts => 0 );
+	is( scalar( sys_init_calls($r) ), 0, 'never calls sys/init' );
+	is( $r->{result}, 0, 'fails' );
+};
+
+subtest 'a failed handoff write prints the ciphertexts once and fails' => sub {
+	my $r = drive( params => holder_params(), provider => MockProvider->new( query_error => 1 ), allow_prompts => 0 );
+	is( $r->{result}, 0, 'fails' );
+	like( $r->{printed}, qr/\Q$_\E/, 'prints a ciphertext' ) for @CIPHERS;
+	like( $r->{printed}, qr/holder-1/, 'names the holder of each one' );
+	no_secret_in( 'never prints or logs the root token', $r->{printed}, @{ $r->{messages} } );
+	is( scalar @{ $r->{prompts} }, 0, 'goes no further' );
+};
+
+subtest 'a root token safe cannot keep is printed once and init fails' => sub {
+	my $r = drive( params => holder_params(), allow_prompts => 0, auth_rc => 1 );
+	is( $r->{result}, 0, 'fails' );
+	like( $r->{printed}, qr/\Q$ROOT\E/, 'prints the token, which exists nowhere else' );
+	no_secret_in( 'no log message or argv element holds it', @{ $r->{messages} }, all_argv($r) );
+	ok( exists $r->{provider}{store}{'secret/lab/openbao/vault/seal/handoff'}, 'still stores the ciphertexts' );
+};
+
+subtest 'an unreadable sys/init answer leaks nothing' => sub {
+	for my $case ( [ 'an error', '{"errors":["permission denied"]}', 0 ], [ 'truncated JSON', qq({"keys_base64":["$CIPHERS[0]"],"root_token":"$ROOT), 0 ], [ 'a failed request', '', 7 ] ) {
+		my ( $label, $out, $rc ) = @$case;
+		my $r = drive( params => holder_params(), allow_prompts => 0, sys_init_out => $out, sys_init_rc => $rc );
+		is( $r->{result}, 0, "fails on $label" );
+		no_secret_in( "nothing printed or logged holds the root token on $label", $r->{printed}, @{ $r->{messages} } );
+	}
+};
+
+subtest 'holder mode refuses a share count that does not match the holders' => sub {
+	my $short = JSON::PP->new->encode( { keys_base64 => [ @CIPHERS[ 0, 1 ] ], root_token => $ROOT } );
+	my $r = drive( params => holder_params(), allow_prompts => 0, sys_init_out => $short );
+	is( $r->{result}, 0, 'fails' );
+	no_secret_in( 'nothing printed or logged holds the root token', $r->{printed}, @{ $r->{messages} } );
 };
 
 done_testing;

@@ -7,6 +7,7 @@ use warnings;    # Genesis min perl version is 5.20
 BEGIN { push @INC, $ENV{GENESIS_LIB} ? $ENV{GENESIS_LIB} : $ENV{HOME} . '/.genesis/lib' }
 
 use Genesis qw/bail info run read_json_from/;
+use Genesis::UI qw/prompt_for_password/;
 
 use parent qw(Genesis::Hook::Addon);
 use JSON::PP;
@@ -78,7 +79,8 @@ sub perform {
 	bail("Could not find any reachable OpenBAO nodes to initialize.") unless $ip;
 
 	# Before any share exists, prove that the deploying vault can keep it.
-	my $dest = $env->secrets_base() . 'vault/seal/keys';
+	my $holder_mode = defined($holders);
+	my $dest = $env->secrets_base() . ( $holder_mode ? 'vault/seal/handoff' : 'vault/seal/keys' );
 	my $provider = $self->_deploying_vault_ready($dest) or return $self->done(0);
 
 	info("Attempting to #Y{initialize} OpenBAO via node $ip");
@@ -89,7 +91,9 @@ sub perform {
 		return $self->done(0);
 	}
 
-	return $self->_init_default( $ip, $provider, $dest );
+	return $holder_mode
+		? $self->_init_holders( $ip, $provider, $dest, $holders, Genesis::Hook::Openbao::SealCustody::seal_threshold($threshold) )
+		: $self->_init_default( $ip, $provider, $dest );
 }
 
 # _node_initialized - ask one node whether it is initialized {{{
@@ -199,6 +203,158 @@ sub _init_default {
 }
 # }}}
 
+# _init_holders - sys/init with each share encrypted to its holder {{{
+# safe has no option for PGP keys, so the kit asks the node itself, with the
+# request body on curl's stdin. OpenBAO returns each share encrypted to its
+# holder's key, so no plain share exists anywhere, the kit's memory included.
+# The ciphertexts go to the deploying vault at <secrets_base>vault/seal/handoff,
+# a different path from vault/seal/keys, so nothing that expects a plain
+# share ever tries to unseal with one.
+sub _init_holders {
+	my ( $self, $ip, $provider, $dest, $holders, $threshold ) = @_;
+	my $name  = $self->env->name;
+	my $count = scalar(@$holders);
+
+	info( "Initializing OpenBAO cluster with %d holder-encrypted share(s), %d needed to unseal...", $count, $threshold );
+	my $body = JSON::PP->new->canonical->encode( {
+		secret_shares    => $count,
+		secret_threshold => $threshold,
+		pgp_keys         => [ map { $_->{pgp_public_key} } @$holders ],
+	} );
+
+	my $curl_opts = $ENV{CURLOPTS} // '';
+	my $timeout   = $ENV{TIMEOUT}  // 30;
+	my @curl = ( 'curl', '-sk' );
+	push @curl, split( ' ', $curl_opts ) if $curl_opts;
+	push @curl, ( '-m', $timeout, '-X', 'PUT', '--data-binary', '@-', "https://$ip/v1/sys/init" );
+	my ( $out, $rc ) = run( { %SECRET_RUN, stdin => $body }, @curl );
+
+	my $result  = _json_object($out);
+	my $listed  = ref($result) eq 'HASH' && ref( $result->{keys_base64} ) eq 'ARRAY' ? $result->{keys_base64} : [];
+	my @ciphers = grep { defined($_) && !ref($_) && /\A[A-Za-z0-9+\/=]+\z/ } @$listed;
+	my $root    = ref($result) eq 'HASH' && defined( $result->{root_token} ) && !ref( $result->{root_token} ) ? $result->{root_token} : '';
+	unless ( $rc == 0 && @ciphers == $count && @ciphers == @$listed && length($root) ) {
+		my @errors = ref($result) eq 'HASH' && ref( $result->{errors} ) eq 'ARRAY' ? @{ $result->{errors} } : ();
+		info( "#R{x} sys/init on %s did not return %d encrypted share(s) and a root token (curl exited %d).", $ip, $count, $rc );
+		info( "  OpenBAO said: %s", _one_line( _scrub( join( '; ', grep { defined && !ref } @errors ), $root ) ) ) if @errors;
+		info("  The rest of the answer is withheld, because it may hold the root token.");
+		info( "  Check whether the node is now initialized with #G{curl -sk https://%s/v1/sys/init} before trying again.", $ip );
+		return $self->done(0);
+	}
+
+	# safe keeps the root token in its target, as safe init does. The token
+	# goes on stdin, and safe stores it without needing the cluster unsealed.
+	my ( undef, $auth_rc ) = run( { %SECRET_RUN, stdin => "$root\n" }, 'safe', '-T', $name, 'auth', 'token' );
+	my $token_kept = $auth_rc == 0;
+
+	my %record = (
+		threshold      => $threshold,
+		shares         => $count,
+		initialized_at => strftime( '%Y-%m-%dT%H:%M:%SZ', gmtime ),
+		( map { ( 'holder' . ( $_ + 1 ) => $holders->[$_]{name}, 'fingerprint' . ( $_ + 1 ) => uc( $holders->[$_]{fingerprint} ) ) } 0 .. $count - 1 ),
+	);
+	my $stored = $self->_store_shares( $provider, $dest, \@ciphers, 'share' )
+		&& eval { $provider->set_path( $dest, \%record ); 1 };
+
+	unless ($stored) {
+		info( "#R{x} The deploying vault did not keep the handoff record at #C{%s}.", $dest );
+		$self->_print_once(
+			"The encrypted shares are printed below, once, and this is the only copy. Each one opens only with its holder's key."
+			. " Hand each to its holder, or store them outside this cluster, now.",
+			map { sprintf( "Share %d for %s (%s): %s", $_ + 1, $holders->[$_]{name}, uc( $holders->[$_]{fingerprint} ), $ciphers[$_] ) } 0 .. $count - 1
+		);
+	}
+	unless ($token_kept) {
+		info( "#R{x} safe could not keep the root token in the target #C{%s}.", $name );
+		$self->_print_once(
+			"The root token is printed below, once, and this is the only copy. OpenBAO cannot make another, so store it now.",
+			"Initial Root Token: $root"
+		);
+	}
+	return $self->done(0) unless $stored && $token_kept;
+
+	info(
+		"#G{+} Stored %d holder-encrypted share(s) in the deploying vault at #M{%s} (#C{%s}).",
+		$count, $provider->url // '', $dest
+	);
+	info( "  The root token is saved in the safe target #C{%s}.", $name );
+	info("#G{OpenBAO initialized successfully!} It stays sealed until %d holders unseal it.", $threshold);
+
+	# A quorum of holders can open the cluster now, but only from a terminal.
+	unless ( $self->_may_prompt ) {
+		info("");
+		info( "Each holder decrypts their share with #C{base64 -d | gpg -d}. Then, with %d of them, run:", $threshold );
+		info( "  #G{genesis %s do unseal}", $name );
+		return $self->done(1);
+	}
+
+	info("");
+	info( "Ask %d holders to decrypt their shares with #C{base64 -d | gpg -d} and enter them below.", $threshold );
+	my @shares;
+	while ( @shares < $threshold ) {
+		my $share = $self->_prompt_share( sprintf( "  Decrypted share %d of %d: ", @shares + 1, $threshold ) );
+		last unless defined($share) && length($share);
+		$share =~ s/^\s+|\s+$//g;
+		if ( $share !~ /\A[A-Za-z0-9+\/=]+\z/ ) {
+			info("  #Y{!} That does not look like a decrypted share, so it was not used.");
+			next;
+		}
+		push @shares, $share;
+	}
+	if ( @shares < $threshold ) {
+		info( "#Y{!} Only %d of %d shares were entered, so the cluster stays sealed.", scalar(@shares), $threshold );
+		info( "  Unseal it with the holders through #G{genesis %s do unseal}.", $name );
+		return $self->done(1);
+	}
+
+	if ( $self->_unseal_with( \@shares ) ) {
+		$self->{unsealed} = 1;
+		info("#G{+} OpenBAO is unsealed.");
+	} else {
+		info( "#Y{!} The cluster is not fully unsealed. Finish with the holders through #G{genesis %s do unseal}.", $name );
+	}
+	return $self->done(1);
+}
+# }}}
+
+# _may_prompt - whether this run may ask holders for their shares {{{
+# post-deploy passes allow_prompts, which is false under -y or without a
+# terminal. A direct `genesis <env> do init` may prompt from a terminal.
+sub _may_prompt {
+	my ($self) = @_;
+	return $self->{allow_prompts} ? 1 : 0 if exists $self->{allow_prompts};
+	return -t STDIN ? 1 : 0;
+}
+# }}}
+
+sub _prompt_share { my ( $self, $label ) = @_; return prompt_for_password($label) }
+
+# _unseal_with - hand decrypted shares to the unseal addon {{{
+# The addon submits them to every node's own sys/unseal, waits for a leader,
+# and creates the secret mount a holder-mode cluster still lacks. Returns 1
+# when every node ends up unsealed.
+sub _unseal_with {
+	my ( $self, $shares ) = @_;
+	my $kit = $self->{kit} // $self->kit;
+	my $ok = eval {
+		require $kit->path('hooks/addon-unseal~u.pm');
+		Genesis::Hook::Addon::Openbao::Unseal->init(
+			kit           => $kit,
+			env           => $self->env,
+			script        => 'unseal',
+			args          => [],
+			seal_keys     => $shares,
+			allow_prompts => 1,
+		)->perform;
+	};
+	if ($@) {
+		info( "#Y{!} The unseal addon failed: %s", _one_line($@) );
+		return 0;
+	}
+	return $ok ? 1 : 0;
+}
+# }}}
+
 # _store_shares - write shares to the deploying vault and check them {{{
 # Each share goes to safe on stdin, never in argv. The whole set is then
 # read back and compared by SHA-256 digest. Returns 1 only when every share
@@ -232,16 +388,24 @@ sub _store_shares {
 # }}}
 
 # _print_shares_once - the last copy, when the deploying vault failed {{{
-# Prints the shares once, straight to the terminal and never to a log, and
-# never prints the root token, which safe keeps in its target.
+# Never prints the root token, which safe keeps in its target.
 sub _print_shares_once {
-	my ( $self, $shares, $label ) = @_;
-	$label //= 'Unseal Key';
+	my ( $self, $shares ) = @_;
+	info("#R{The deploying vault did not keep the unseal shares.}");
+	$self->_print_once(
+		"They are printed below, once, and this is the only copy. Store them outside this cluster now, then write them to the deploying vault.",
+		map { sprintf( "Unseal Key %d: %s", $_ + 1, $shares->[$_] ) } 0 .. $#$shares
+	);
+}
+# }}}
+
+# _print_once - print secret lines once, to the terminal and never to a log {{{
+sub _print_once {
+	my ( $self, $why, @lines ) = @_;
 	info("");
-	info("#R{The deploying vault did not keep the unseal shares.} They are printed below, once, and this is");
-	info("#R{the only copy.} Store them outside this cluster now, then write them to the deploying vault.");
+	info("#R{$why}");
 	info( "#C{%s}", "=" x 60 );
-	print "$label " . ( $_ + 1 ) . ": $shares->[$_]\n" for 0 .. $#$shares;
+	print "$_\n" for @lines;
 	info( "#C{%s}", "=" x 60 );
 }
 # }}}

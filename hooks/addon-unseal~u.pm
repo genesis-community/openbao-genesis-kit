@@ -65,6 +65,7 @@ sub perform {
 	info("");
 	if (!@sealed) {
 		info("#G{+ All OpenBAO nodes are unsealed}");
+		$self->_ensure_secret_mount;
 		return $self->done(1);
 	}
 
@@ -262,6 +263,45 @@ sub _seal_status {
 	return undef unless $rc == 0 && $out;
 	my $status = eval { JSON::PP::decode_json($out) };
 	return ref($status) eq 'HASH' ? $status : undef;
+}
+# }}}
+
+# _ensure_secret_mount - finish a holder-mode init once the cluster is open {{{
+# A holder-mode init leaves the cluster sealed, so the secret KV v2 mount and
+# the handshake that `safe init` makes do not exist until the first unseal.
+# The deploying vault's handoff record marks such a cluster. Without one, or
+# without a token, this does nothing. Returns 1 when the mount exists.
+sub _ensure_secret_mount {
+	my ($self) = @_;
+	my $name = $self->env->name;
+
+	my $handoff = eval { $self->env->secrets_base() . 'vault/seal/handoff' };
+	return 0 unless $handoff && eval { $self->vault->has($handoff) };
+
+	my (undef, $auth_rc) = run({ stderr => 0 }, 'safe', '-T', $name, 'auth', 'status');
+	unless ($auth_rc == 0) {
+		info("#Y{!} Not authenticated to OpenBAO, so its #C{secret} mount was not checked.");
+		return 0;
+	}
+
+	my ($out, $rc) = run({ stderr => 0 }, 'safe', '-T', $name, 'vault', 'secrets', 'list', '-format=json');
+	my $mounts = $rc == 0 ? eval { JSON::PP::decode_json($out) } : undef;
+	unless (ref($mounts) eq 'HASH') {
+		info("#Y{!} Could not list the OpenBAO mounts, so the #C{secret} mount was not checked.");
+		return 0;
+	}
+	return 1 if exists $mounts->{'secret/'};
+
+	info("Creating the #C{secret} KV v2 mount, which a holder-mode init leaves for the first unseal...");
+	my (undef, $enable_rc) = run({ stderr => 0 }, 'safe', '-T', $name, 'vault', 'secrets', 'enable', '-path=secret', 'kv-v2');
+	unless ($enable_rc == 0) {
+		info("#R{x} Could not create the #C{secret} mount. Create it with #G{safe -T %s vault secrets enable -path=secret kv-v2}.", $name);
+		return 0;
+	}
+	my (undef, $knock_rc) = run({ stderr => 0 }, 'safe', '-T', $name, 'set', 'secret/handshake', 'knock=knock');
+	info("#Y{!} Could not write #C{secret/handshake}.") unless $knock_rc == 0;
+	info("  #G{+} Created the #C{secret} mount");
+	return 1;
 }
 # }}}
 

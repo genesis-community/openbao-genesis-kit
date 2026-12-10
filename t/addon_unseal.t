@@ -52,6 +52,11 @@ sub get {
 	die "vault unreachable\n" if $self->{fail};
 	return $self->{data} // {};
 }
+sub has {
+	my ($self, $path) = @_;
+	push @{ $self->{checks} }, $path;
+	return $self->{handoff} && $path eq '/secret/lab/openbao/vault/seal/handoff' ? 1 : 0;
+}
 
 package main;
 
@@ -612,6 +617,58 @@ subtest 'perform unseals a fully sealed cluster with handed keys and no cluster 
 	is_deeply( [ sort values %sealed ], [ 0, 0, 0 ], 'all three nodes opened' );
 	ok( !( grep { $_->{cmd} =~ /^safe / } @$calls ), 'never reads keys back through the cluster' );
 	ok( ( grep { $_->{cmd} =~ m{sys/health} } @$calls ), 'waited for an active node' );
+};
+
+# --- finishing a holder-mode init --------------------------------------------------
+
+sub drive_mount {
+	my (%o) = @_;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local $ENV{OPENBAO_ACTIVE_WAIT} = 0;
+	local *Genesis::Hook::Addon::Openbao::Unseal::read_json_from = sub {
+		return ( { Tables => [ { Rows => [ { ips => '10.0.20.5' } ] } ] }, 0 );
+	};
+	my $sealed = 1;
+	my $calls  = install_run( sub {
+		my ($cmd) = @_;
+		return ( JSON::PP::encode_json( { sealed => $sealed ? JSON::PP::true : JSON::PP::false } ), 0 ) if $cmd =~ m{sys/seal-status};
+		if ( $cmd =~ m{sys/unseal} ) { $sealed = 0; return ( JSON::PP::encode_json( { sealed => JSON::PP::false } ), 0 ) }
+		return ( JSON::PP::encode_json( { sealed => JSON::PP::false, standby => JSON::PP::false } ), 0 ) if $cmd =~ m{sys/health};
+		return ( '', $o{auth_rc} // 0 ) if $cmd =~ /^safe -T \S+ auth status$/;
+		return ( $o{mounts} // '{"sys/":{},"identity/":{}}', 0 ) if $cmd =~ /^safe -T \S+ vault secrets list -format=json$/;
+		return ( '', 0 ) if $cmd =~ /^safe -T \S+ vault secrets enable /;
+		return ( '', 0 ) if $cmd =~ /^safe -T \S+ set secret\/handshake /;
+		return ( '', 1 );
+	} );
+	my $self = build_self( seal_keys => ['HANDEDKEYONE'], vault => MockVault->new( handoff => $o{handoff} ) );
+	my $result = $self->perform;
+	return { result => $result, calls => $calls };
+}
+
+subtest 'unseal creates the secret mount a holder-mode init left for it' => sub {
+	my $r = drive_mount( handoff => 1 );
+	is( $r->{result}, 1, 'reports success' );
+	my @enable = grep { $_->{cmd} =~ /vault secrets enable/ } @{ $r->{calls} };
+	is( scalar @enable, 1, 'enables one mount' );
+	is_deeply( $enable[0]{args}, [ 'safe', '-T', 'lab-openbao', 'vault', 'secrets', 'enable', '-path=secret', 'kv-v2' ], 'a KV v2 mount at secret/' );
+	ok( ( grep { $_->{cmd} eq 'safe -T lab-openbao set secret/handshake knock=knock' } @{ $r->{calls} } ), 'writes the handshake safe init would have written' );
+};
+
+subtest 'unseal leaves an existing secret mount alone' => sub {
+	my $r = drive_mount( handoff => 1, mounts => '{"secret/":{"type":"kv"},"sys/":{}}' );
+	ok( !( grep { $_->{cmd} =~ /vault secrets enable|set secret\/handshake/ } @{ $r->{calls} } ), 'creates nothing' );
+};
+
+subtest 'unseal touches no mount without a handoff record' => sub {
+	my $r = drive_mount( handoff => 0 );
+	ok( !( grep { $_->{cmd} =~ /^safe / } @{ $r->{calls} } ), 'makes no safe call at all' );
+};
+
+subtest 'unseal does not try to mount without a token' => sub {
+	my $r = drive_mount( handoff => 1, auth_rc => 1 );
+	ok( !( grep { $_->{cmd} =~ /vault secrets/ } @{ $r->{calls} } ), 'lists and creates nothing' );
+	is( $r->{result}, 1, 'still reports the unseal a success' );
 };
 
 done_testing;
