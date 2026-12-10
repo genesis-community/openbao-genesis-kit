@@ -84,17 +84,23 @@ sub install_run {
 		my $cmd = join(' ', @args);
 		return ("Initialized true\nSealed false\n", 0) if $cmd =~ /vault status$/;
 		return ('', 0)                                 if $cmd =~ / auth status$/;
-		return ("path is already in use at approle/\n", 2) if $cmd =~ /auth enable approle/;
+		# What Genesis hands back for an approle mount that is already there:
+		# safe exits 1 and merges the engine's error with its own line.
+		return ("Error enabling approle auth: Error making API request.\n\n"
+			. "URL: POST https://10.0.0.5/v1/sys/auth/approle\nCode: 400. Errors:\n\n"
+			. "* path is already in use at approle/\n!! exit status 2", 1) if $cmd =~ /auth enable approle/;
 		if ($cmd =~ /vault list -format=json auth\/approle\/role$/) {
 			return (encode_json($opts{roles} // []), 0);
 		}
 		if ($cmd =~ /vault list -format=json auth\/approle\/role\/doomsday\/secret-id$/) {
-			# An empty list is what bao answers with no secret IDs: it prints
-			# {} and exits 2, and safe adds its own "!! exit status 2".
-			# Older vault builds said "No value found" instead.
+			# With no secret IDs, bao and vault print {} and exit 2. safe
+			# exits 1 for that and adds "!! exit status 2" on stderr, and
+			# Genesis trims the trailing newline from stdout. Older vault
+			# builds said "No value found" instead.
 			unless (@{$opts{accessors} // []}) {
-				return ('', 2, 'No value found at auth/approle/role/doomsday/secret-id') if $opts{no_value_found};
-				return ("{}\n", 2, "!! exit status 2\n");
+				return ('', 1, "No value found at auth/approle/role/doomsday/secret-id\n!! exit status 2\n")
+					if $opts{no_value_found};
+				return ('{}', 1, "!! exit status 2\n");
 			}
 			return (encode_json($opts{accessors}), 0);
 		}
@@ -227,19 +233,26 @@ subtest 'skips without touching OpenBAO when no deploying vault resolves' => sub
 		'changes nothing on the deployed OpenBAO');
 };
 
-subtest 'reads only an empty object with exit 2 as no secret IDs' => sub {
+subtest 'reads only an empty object from an exit 2 as no secret IDs' => sub {
 	no strict 'refs';
 	no warnings 'redefine', 'once';
 	my @answer;
 	local *Genesis::Hook::PostDeploy::Openbao::run = sub { return @answer };
 	my $list = \&Genesis::Hook::PostDeploy::Openbao::_doomsday_secret_id_accessors;
 
-	@answer = ("{}\n", 2, "!! exit status 2\n");
-	is_deeply([$list->('lab-mgmt')], [1], 'an empty object with exit 2 is an empty list');
-	@answer = (qq({"errors":["permission denied"]}\n), 2, "!! exit status 2\n");
+	@answer = ('{}', 1, "!! exit status 2\n");
+	is_deeply([$list->('lab-mgmt')], [1], 'an empty object with exit 2 under safe is an empty list');
+	@answer = ('{}', 2, '');
+	is_deeply([$list->('lab-mgmt')], [1], 'an empty object with exit 2 from the engine itself is an empty list');
+	@answer = (qq({"errors":["permission denied"]}), 1, "!! exit status 2\n");
 	is(($list->('lab-mgmt'))[0], undef, 'an object that says something is a failure');
-	@answer = ("{}\n", 1, "!! dial tcp: connection refused\n");
-	is(($list->('lab-mgmt'))[0], undef, 'an empty object with another exit code is a failure');
+	@answer = ('{}', 1, "!! dial tcp: connection refused\n");
+	is(($list->('lab-mgmt'))[0], undef, 'an empty object with another failure is a failure');
+	@answer = ('{}', 1, "!! exit status 1\n");
+	is(($list->('lab-mgmt'))[0], undef, 'an empty object with exit 1 from the engine is a failure');
+	@answer = ('', 1, "Error listing auth/approle/role/nosuch/secret-id: Error making API request.\n\n"
+		. "Code: 400. Errors:\n\n* role \"nosuch\" does not exist\n!! exit status 2\n");
+	is(($list->('lab-mgmt'))[0], undef, 'a missing role is a failure, even with exit 2');
 	@answer = (encode_json([ACCESSOR]), 0, '');
 	is_deeply([$list->('lab-mgmt')], [1, ACCESSOR], 'a list is read as accessors');
 };

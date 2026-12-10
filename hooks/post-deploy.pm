@@ -323,8 +323,12 @@ sub _set_secret_on_stdin {
 
 # _doomsday_secret_id_accessors - accessors of every doomsday secret_id {{{
 # Returns (1, @accessors), or (undef, $error) when they can't be listed.
-# A list with nothing in it is not an error, though both CLIs exit 2 for
-# it: bao prints an empty JSON object, {}, and vault says "No value found".
+# A list with nothing in it is not an error, though bao and vault both
+# print an empty JSON object, {}, and exit 2 for it. safe turns that exit 2
+# into its own exit 1 and says "!! exit status 2" on stderr, so an empty
+# object counts as an empty list only beside an exit 2 from the engine,
+# whether it comes straight back or through safe. Older vault builds said
+# "No value found" instead.
 sub _doomsday_secret_id_accessors {
 	my ($name) = @_;
 	my ($out, $rc, $err) = run({ stderr => 0 },
@@ -333,7 +337,8 @@ sub _doomsday_secret_id_accessors {
 	my $text = join(' ', grep {defined} $out, $err);
 	return (1) if $rc != 0 && $text =~ /No value found/i;
 	my $list = eval {JSON::PP::decode_json($out // '')};
-	return (1) if $rc == 2 && ref($list) eq 'HASH' && !%$list;
+	my $engine_exit_2 = $rc == 2 || ($rc == 1 && ($err // '') =~ /^!! exit status 2$/m);
+	return (1) if $engine_exit_2 && ref($list) eq 'HASH' && !%$list;
 	$list = undef unless $rc == 0;
 	return (1, grep {defined && !ref && /\S/} @$list) if ref($list) eq 'ARRAY';
 	$text =~ s/\s+/ /g;
