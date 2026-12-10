@@ -13,7 +13,7 @@ use Genesis qw/bail info warning error mkfile_or_fail count_nouns/;
 sub init {
 	my $class = shift;
 	my $obj = $class->SUPER::init(@_);
-	$obj->check_minimum_genesis_version('3.1.0');
+	$obj->check_minimum_genesis_version('3.2.0');
 	return $obj;
 }
 

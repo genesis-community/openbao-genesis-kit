@@ -20,7 +20,7 @@ OpenBAO process per node, managed by BPM.
 
 ## Prerequisites
 
-- Genesis 3.1.0 or later
+- Genesis 3.2.0 or later
 
 - A BOSH director with a cloud config that provides the target network, VM
   type, and disk type

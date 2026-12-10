@@ -19,7 +19,7 @@ sub init {
   my ($class, %ops) = @_;
   my $self = $class->SUPER::init(%ops);
 
-  $self->check_minimum_genesis_version('3.1.0');
+  $self->check_minimum_genesis_version('3.2.0');
   return $self;
 }
 1;

@@ -15,7 +15,7 @@ use JSON::PP;
 sub init {
   my ($class, %ops) = @_;
   my $obj = $class->SUPER::init(%ops);
-  $obj->check_minimum_genesis_version('3.1.0');
+  $obj->check_minimum_genesis_version('3.2.0');
   return $obj;
 }
 # }}}

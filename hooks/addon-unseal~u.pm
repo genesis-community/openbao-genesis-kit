@@ -18,7 +18,7 @@ require(dirname(__FILE__) . '/_seal_custody.pm');
 sub init {
 	my $class = shift;
 	my $obj = $class->SUPER::init(@_);
-	$obj->check_minimum_genesis_version('3.1.0');
+	$obj->check_minimum_genesis_version('3.2.0');
 	return $obj;
 }
 

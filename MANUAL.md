@@ -15,7 +15,7 @@ workflows (init, seal, unseal, target, auth) work unchanged.
 
 ## Version Compatibility
 
-This kit requires Genesis 3.1.0 or higher. It is currently at version 1.1.0.
+This kit requires Genesis 3.2.0 or higher. It is currently at version 1.1.0.
 
 ## Features
 
