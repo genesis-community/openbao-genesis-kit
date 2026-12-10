@@ -357,6 +357,67 @@ sub _expand_static_ip {
 }
 # }}}
 
+# read_secret - read a secret from a vault, and say why a read did not finish {{{
+# Returns the secret, or undef when nothing is stored there, and a second
+# value that is undef for a read that finished, 'denied' when the vault
+# refused it, and 'failed' for any other failure.
+#
+# Genesis builds after 3.2.0 have read_flattened_secret, which tells
+# nothing stored from a read that failed.  Genesis 3.2.0 does not, and its
+# get answers {} for both, so on 3.2.0 a refused read would look like a
+# missing copy.  There, safe exists runs first, and get runs only on a
+# secret that it says is there, so an empty answer from get is a failure.
+# What the vault said is never repeated.
+sub read_secret {
+	my ($vault, $path) = @_;
+	return (undef, 'failed') unless ref($vault) && defined($path);
+	if ($vault->can('read_flattened_secret')) {
+		my $data = eval { $vault->read_flattened_secret($path) };
+		return (undef, read_failure($@)) if $@;
+		return (ref($data) eq 'HASH' && %$data ? $data : undef, undef);
+	}
+	my ($exists, $failed) = secret_exists($vault, $path);
+	return (undef, $failed) unless defined $exists;
+	return (undef, undef) unless $exists;
+	my $data = eval { $vault->get($path) };
+	return (undef, read_failure($@)) if $@;
+	return (undef, 'failed') unless ref($data) eq 'HASH' && %$data;
+	return ($data, undef);
+}
+# }}}
+
+# secret_exists - whether a vault holds a secret at a path {{{
+# Returns 1 or 0, or undef with 'denied' or 'failed' when the check did not
+# finish.  Service::Vault's has answers false for a check that failed in
+# Genesis 3.2.0 and in some later builds, so this never uses it.  On a
+# build without read_flattened_secret it runs safe exists, which exits 0
+# for a secret that is there and 1 with nothing on stderr for one that is
+# not, and prints an error for anything else.
+sub secret_exists {
+	my ($vault, $path) = @_;
+	return (undef, 'failed') unless ref($vault) && defined($path);
+	if ($vault->can('read_flattened_secret')) {
+		my $data = eval { $vault->read_flattened_secret($path) };
+		return (undef, read_failure($@)) if $@;
+		return (defined($data) ? 1 : 0, undef);
+	}
+	my ($out, $rc, $err) = eval { $vault->query({ stderr => 0 }, 'exists', $path) };
+	return (undef, read_failure($@)) if $@;
+	return (1, undef) if defined($rc) && $rc == 0;
+	my $said = join("\n", grep { /\S/ && !/\AWARNING: TLS certificate verification disabled/ }
+		map { s/\A\s+|\s+\z//gr } split(/\n/, ($err // '') . "\n" . ($out // '')));
+	return (0, undef) if defined($rc) && $rc == 1 && $said eq '';
+	return (undef, read_failure($said));
+}
+# }}}
+
+# read_failure - 'denied' when a vault refused a read, otherwise 'failed' {{{
+sub read_failure {
+	my ($said) = @_;
+	return (($said // '') =~ /permission denied|\b403\b|forbidden/i) ? 'denied' : 'failed';
+}
+# }}}
+
 # seal_key_values - the key1..keyN values of a seal keys secret, in order {{{
 # Values that are not well-formed shares are dropped.  Never logs a value.
 sub seal_key_values {

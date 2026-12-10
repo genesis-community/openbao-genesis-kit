@@ -239,15 +239,12 @@ sub _refuse {
 # _read_secret - read a secret from the deploying vault {{{
 # Returns the secret, or undef when nothing is stored there, and a second
 # value that says why the read did not finish: 'denied' when the vault
-# refused it, 'failed' for anything else. What the vault said is never
-# repeated, so no part of a secret or token can reach the terminal.
+# refused it, 'failed' for anything else.  SealCustody::read_secret reads
+# strictly on every Genesis build, 3.2.0 included.  What the vault said is
+# never repeated, so no part of a secret or token can reach the terminal.
 sub _read_secret {
 	my ($self, $service, $path) = @_;
-	my $data = eval {
-		$service->can('read_flattened_secret') ? $service->read_flattened_secret($path) : $service->get($path)
-	};
-	return (undef, $@ =~ /permission denied|\b403\b|forbidden/i ? 'denied' : 'failed') if $@;
-	return (ref($data) eq 'HASH' && %$data ? $data : undef, undef);
+	return Genesis::Hook::Openbao::SealCustody::read_secret($service, $path);
 }
 # }}}
 

@@ -20,6 +20,8 @@ use File::Temp qw(tempdir);
 use Test::More;
 use JSON::PP;
 use Digest::SHA qw(sha256_hex);
+use lib "$FindBin::Bin/lib";
+use FakeSafe;
 
 require "$FindBin::Bin/../hooks/post-deploy.pm";
 require "$FindBin::Bin/../hooks/pre-deploy.pm";
@@ -434,6 +436,8 @@ subtest 'pre-deploy reads nothing from a load balancer in front of this cluster'
 #   url      the deploying vault, default somewhere else
 #   data     what it holds at vault/seal/keys, default nothing
 #   handoff  whether it holds a handoff record
+#   service  a deploying vault to use in place of the MockService
+#   env      the class of the environment, default MockPreEnv
 sub predeploy_cluster {
 	my (%o) = @_;
 	no strict 'refs';
@@ -463,9 +467,9 @@ sub predeploy_cluster {
 		my $fmt = shift // '';
 		push @messages, @_ ? sprintf( $fmt, @_ ) : $fmt;
 	};
-	my $service = MockService->new( url => $o{url} // 'https://10.99.0.10:8200', data => $o{data} // {}, handoff => $o{handoff},
+	my $service = $o{service} // MockService->new( url => $o{url} // 'https://10.99.0.10:8200', data => $o{data} // {}, handoff => $o{handoff},
 		map { ( $_ => $o{$_} ) } grep { exists $o{$_} } qw/deny deny_handoff fail/ );
-	my $env     = MockPreEnv->new(
+	my $env     = ( $o{env} // 'MockPreEnv' )->new(
 		store  => MockStore->new( service => $service ),
 		domain => $o{domain},
 		exodus => $o{exodus},
@@ -799,6 +803,95 @@ subtest 'pre-deploy says when the read of the handoff record was denied' => sub 
 subtest 'pre-deploy deploys a fresh cluster even when the read fails' => sub {
 	is( predeploy_cluster( label => 'denied-fresh', deny => 1 )->{rc}, 1, 'there are no shares to keep yet' );
 };
+
+# --- pre-deploy: reads through the real Service::Vault of this Genesis -----------
+
+# Genesis 3.2.0 has no read_flattened_secret, and its get answers {} both
+# for nothing stored and for a read that failed. These tests run the
+# Service::Vault of the Genesis library under test against a fake safe, so
+# they reach whichever read that library has. OldGenesisVault hides
+# read_flattened_secret from can(), which is how the kit tells the builds
+# apart, so a newer library also runs the 3.2.0 path.
+package OldGenesisVault {
+	our @ISA = ('Service::Vault');
+	sub can { my ( $self, $m ) = @_; return undef if $m eq 'read_flattened_secret'; return $self->SUPER::can($m) }
+}
+
+my @VAULT_KINDS = (
+	[ 'this Genesis' => 'Service::Vault' ],
+	[ 'Genesis without read_flattened_secret' => 'OldGenesisVault' ],
+);
+my $KEYS    = 'secret/lab/openbao/vault/seal/keys';
+my $HANDOFF = 'secret/lab/openbao/vault/seal/handoff';
+my $THREE   = { data => { key1 => share('REALONE'), key2 => share('REALTWO'), key3 => share('REALTHREE') } };
+
+sub real_vault {
+	my ( $class, %paths ) = @_;
+	FakeSafe::start(%paths);
+	return bless { url => 'https://10.99.0.10:8200', name => 'mgmt-vault' }, $class;
+}
+
+for my $kind (@VAULT_KINDS) {
+	my ( $what, $class ) = @$kind;
+
+	subtest "read_secret tells a denied or failed read from a missing secret ($what)" => sub {
+		my $v = real_vault( $class, $KEYS => $THREE, 'secret/denied' => 'denied', 'secret/failed' => 'failed' );
+		my ( $data, $failed ) = Genesis::Hook::Openbao::SealCustody::read_secret( $v, $KEYS );
+		is( ref($data) && scalar( keys %$data ), 3, 'reads a secret that is there' );
+		is( $failed, undef, 'with no failure' );
+		is_deeply( [ Genesis::Hook::Openbao::SealCustody::read_secret( $v, 'secret/nothing' ) ], [ undef, undef ], 'answers undef for nothing stored' );
+		is_deeply( [ Genesis::Hook::Openbao::SealCustody::read_secret( $v, 'secret/denied' ) ], [ undef, 'denied' ], 'says a refused read was denied' );
+		is_deeply( [ Genesis::Hook::Openbao::SealCustody::read_secret( $v, 'secret/failed' ) ], [ undef, 'failed' ], 'says an unanswered read failed' );
+		is_deeply( [ Genesis::Hook::Openbao::SealCustody::secret_exists( $v, $KEYS ) ], [ 1, undef ], 'secret_exists finds the secret' );
+		is_deeply( [ Genesis::Hook::Openbao::SealCustody::secret_exists( $v, 'secret/nothing' ) ], [ 0, undef ], 'secret_exists finds nothing' );
+		is_deeply( [ Genesis::Hook::Openbao::SealCustody::secret_exists( $v, 'secret/denied' ) ], [ undef, 'denied' ], 'secret_exists says denied' );
+		is_deeply( [ Genesis::Hook::Openbao::SealCustody::secret_exists( $v, 'secret/failed' ) ], [ undef, 'failed' ], 'secret_exists says failed' );
+		FakeSafe::stop();
+	};
+
+	subtest "pre-deploy refuses a denied read of the outside copy, never calling it missing ($what)" => sub {
+		my $r = predeploy_cluster( label => "real-denied-$class", health => { '10.0.20.5' => $OPEN },
+			service => real_vault( $class, $KEYS => 'denied', $HANDOFF => 'denied' ) );
+		FakeSafe::stop();
+		is( $r->{rc}, 0, 'refuses' );
+		like( $r->{text}, qr{could not read /?secret/lab/openbao/vault/seal/keys}, 'says it could not read the copy' );
+		like( $r->{text}, qr/the vault denied the read/, 'says the read was denied' );
+		unlike( $r->{text}, qr/holds neither/, 'never says the copy is missing' );
+		unlike( $r->{text}, qr/403|Errors|permission/, 'never echoes what safe said' );
+	};
+
+	subtest "pre-deploy refuses a failed read of the outside copy, never calling it missing ($what)" => sub {
+		my $r = predeploy_cluster( label => "real-failed-$class", health => { '10.0.20.5' => $OPEN },
+			service => real_vault( $class, $KEYS => 'failed', $HANDOFF => 'failed' ) );
+		FakeSafe::stop();
+		is( $r->{rc}, 0, 'refuses' );
+		like( $r->{text}, qr/the read did not finish/, 'says the read did not finish' );
+		unlike( $r->{text}, qr/holds neither/, 'never says the copy is missing' );
+	};
+
+	subtest "pre-deploy refuses a denied read of the handoff record ($what)" => sub {
+		my $r = predeploy_cluster( label => "real-handoff-$class", health => { '10.0.20.5' => $OPEN },
+			service => real_vault( $class, $HANDOFF => 'denied' ) );
+		FakeSafe::stop();
+		is( $r->{rc}, 0, 'refuses' );
+		like( $r->{text}, qr{could not read /?secret/lab/openbao/vault/seal/handoff}, 'names the handoff record' );
+		unlike( $r->{text}, qr/holds neither/, 'never says the record is missing' );
+	};
+
+	subtest "pre-deploy still finds a missing copy missing, and a copy that is there ($what)" => sub {
+		my $r = predeploy_cluster( label => "real-absent-$class", health => { '10.0.20.5' => $OPEN },
+			service => real_vault($class) );
+		FakeSafe::stop();
+		is( $r->{rc}, 0, 'refuses a cluster with no outside copy' );
+		like( $r->{text}, qr/holds neither/, 'says the copy is missing' );
+
+		$r = predeploy_cluster( label => "real-present-$class", health => { '10.0.20.5' => $OPEN },
+			service => real_vault( $class, $KEYS => $THREE ) );
+		FakeSafe::stop();
+		is( $r->{rc}, 1, 'goes ahead with a copy that reaches the threshold' );
+		is( read_file( $r->{file} ), join( "\n", map { share($_) } qw/REALONE REALTWO REALTHREE/ ), 'hands on the keys' );
+	};
+}
 
 # --- pre-deploy: the outside copy must be this cluster's --------------------------
 
