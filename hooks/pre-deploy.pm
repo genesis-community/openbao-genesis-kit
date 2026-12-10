@@ -189,7 +189,7 @@ sub perform {
 sub _refuse {
 	my ($self, $why, @advice) = @_;
 
-	if (($ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} // '') =~ /\A(?:1|y|yes|true)\z/i) {
+	if (_overridden()) {
 		info(
 			'[[  - #Yr{#@{!} warning} >>%s, but '.
 			'OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY is set, so the deploy goes ahead and '.
@@ -243,10 +243,16 @@ sub _refuse_unread {
 # Takes the secrets base, the deploying vault, whether a node is unsealed,
 # the reason, and optionally the paragraph that explains what was found,
 # which replaces the default one.
+#
+# The copy command reads through the safe target named after the
+# environment, which can point anywhere, so it is given only after that
+# target reports this cluster's cluster_id and the copy it would read is
+# there. Otherwise the message says what to do first.
 sub _refuse_without_outside_copy {
 	my ($self, $base, $service, $unsealed, $why, $found) = @_;
 	my $env_name = $self->env->name;
 	$why = "this cluster is initialized and $why";
+	return $self->_refuse($why) if _overridden();
 
 	my $dest = defined($base) ? $base : "secret/$env_name/openbao/";
 	$dest =~ s{\A/+}{};
@@ -257,15 +263,98 @@ sub _refuse_without_outside_copy {
 		q{safe -T %s set %svault/seal/keys "$k@-"; done},
 		$env_name, $env_name, $target, $dest
 	);
+	my $point = [ 'Point it at a node of this cluster with %s, and deploy again for the copy command.',
+		"genesis $env_name do target" ];
+
+	my $source = $self->_in_cluster_copy;
+	my @next;
+	if ($source->{status} eq 'present') {
+		@next = (
+			[ 'Copy the shares that kit 1.2 and earlier kept in the cluster to the deploying vault:%s', "\n\n      $copy\n" ],
+			[ 'Then deploy again, and the kit checks the copy against the cluster\'s threshold and its own copy.' ],
+		);
+	} elsif ($source->{status} eq 'absent') {
+		@next = (
+			[ 'The cluster holds no copy at secret/vault/seal/keys, so there is nothing to copy. Write each '.
+			  'share that init printed to the deploying vault as key1 through keyN, entering each one at safe\'s '.
+			  'hidden prompt, starting with:%s', "\n\n      safe -T $target set ${dest}vault/seal/keys key1\n" ],
+			[ 'Then deploy again.' ],
+		);
+	} elsif ($source->{status} eq 'unreadable') {
+		@next = (
+			[ 'The safe target %s reaches this cluster, but the kit could not read secret/vault/seal/keys through it, '.
+			  'because %s. Authenticate with %s, and deploy again for the copy command.',
+			  $env_name, $source->{failed} eq 'denied' ? 'the read was denied' : 'the read did not finish',
+			  "genesis $env_name do target" ],
+		);
+	} elsif (!$unsealed) {
+		@next = (
+			[ 'Unseal this cluster first, so its own copy can be read:%s', "\n\n      genesis $env_name do unseal\n" ],
+			[ 'Then deploy again, and the kit checks the safe target %s and gives the copy command.', $env_name ],
+		);
+	} elsif ($source->{status} eq 'elsewhere') {
+		@next = (
+			[ 'The safe target %s does not reach this cluster, because it reports another cluster_id, so a copy '.
+			  'through it would copy another vault\'s keys.', $env_name ],
+			$point,
+		);
+	} else {
+		@next = (
+			[ 'The kit could not check that the safe target %s reaches this cluster, so it gives no copy command '.
+			  'that reads through it.', $env_name ],
+			$point,
+		);
+	}
 
 	return $self->_refuse($why,
 		$found // [ 'This kit never reads unseal keys from inside the cluster they unseal, so a deploy '.
 		  'now would leave it with no usable copy. It looked for the keys at %s and for a handoff '.
 		  'record at %s in the deploying vault.', $dest . 'vault/seal/keys', $dest . 'vault/seal/handoff' ],
-		($unsealed ? () : [ 'Unseal this cluster first, so its own copy can be read:%s', "\n\n      genesis $env_name do unseal\n" ]),
-		[ 'Copy the shares that kit 1.2 and earlier kept in the cluster to the deploying vault:%s', "\n\n      $copy\n" ],
-		[ 'Then deploy again.' ],
+		@next,
 	);
+}
+# }}}
+
+# _in_cluster_copy - what the cluster itself holds at secret/vault/seal/keys {{{
+# Kit 1.2 and earlier kept the shares there. This reads them only through
+# the safe target named after the environment, and only after that target
+# reports the same cluster_id as a node, so it never reads another vault.
+# Returns { status => ... } with one of these statuses:
+#   present     the copy is there, with report => its seal_key_report
+#   absent      the target reaches this cluster, and nothing is stored there
+#   unreadable  the read did not finish, with failed => 'denied' or 'failed'
+#   elsewhere   the target reports another cluster_id
+#   unverified  there is no target, or no cluster_id to compare
+# The values stay in memory, and nothing here prints one.
+sub _in_cluster_copy {
+	my ($self) = @_;
+	return $self->{in_cluster_copy} if $self->{in_cluster_copy};
+	my $name = $self->env->name;
+	my ($target) = Service::Vault->can('find_by_target') ? eval { Service::Vault->find_by_target($name) } : ();
+	my $result = $self->{in_cluster_copy} = { status => 'unverified' };
+	return $result unless $target;
+
+	my $target_id = Genesis::Hook::Openbao::SealCustody::_cluster_id(
+		$self->_health(Genesis::Hook::Openbao::SealCustody::url_base(scalar(eval { $target->url })))
+	);
+	my ($node_id) = grep { defined }
+		map { Genesis::Hook::Openbao::SealCustody::_cluster_id($self->_health(Genesis::Hook::Openbao::SealCustody::node_url($_))) }
+		$self->_node_ips;
+	return $result unless defined($target_id) && defined($node_id);
+	return $self->{in_cluster_copy} = { status => 'elsewhere' } unless $target_id eq $node_id;
+
+	my ($data, $failed) = $self->_read_secret($target, 'secret/vault/seal/keys');
+	return $self->{in_cluster_copy} = { status => 'unreadable', failed => $failed } if $failed;
+	my $report = Genesis::Hook::Openbao::SealCustody::seal_key_report($data);
+	return $self->{in_cluster_copy} = @{ $report->{keys} }
+		? { status => 'present', report => $report }
+		: { status => 'absent' };
+}
+# }}}
+
+# _overridden - whether the operator chose to deploy without a usable copy {{{
+sub _overridden {
+	return (($ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} // '') =~ /\A(?:1|y|yes|true)\z/i) ? 1 : 0;
 }
 # }}}
 

@@ -433,7 +433,10 @@ sub predeploy_cluster {
 	my $file = "$tmp/predeploy-c1-$o{label}";
 	unlink $file;
 	local $ENV{GENESIS_PREDEPLOY_DATAFILE} = $file;
-	local *Service::Vault::find_by_target = sub { return () };
+	# target is the safe target named after the environment: its URL, what
+	# it holds at secret/vault/seal/keys, and how a read of that goes.
+	my @targets = $o{target} ? ( MockService->new( %{ $o{target} } ) ) : ();
+	local *Service::Vault::find_by_target = sub { return @targets };
 	my %health = %{ $o{health} // {} };
 	# sys/seal-status answers on every initialized node, with the threshold
 	# the test names, unless the test says no node gives one.
@@ -463,15 +466,20 @@ sub predeploy_cluster {
 	);
 	my $self    = bless { env => $env }, 'Genesis::Hook::PreDeploy::Openbao';
 	my $rc      = $self->perform;
-	return { rc => $rc, file => $file, reads => $service->{reads}, text => join( "\n", @messages ) };
+	return { rc => $rc, file => $file, reads => $service->{reads}, text => join( "\n", @messages ),
+		target_reads => @targets ? $targets[0]{reads} : undef };
 }
 
 my $OPEN   = '{"initialized":true,"sealed":false,"standby":false,"cluster_id":"cluster-a"}';
 my $SEALED = '{"initialized":true,"sealed":true,"standby":true}';
 my $FRESH  = '{"initialized":false,"sealed":true,"standby":true}';
 
+# The safe target named after the environment, pointed at a node of this
+# cluster, and holding the copy that kit 1.2 and earlier kept there.
+my $IN_CLUSTER = { url => 'https://10.0.20.5', data => { key1 => 'INCLUSTERONE', key2 => 'INCLUSTERTWO', key3 => 'INCLUSTERTHREE' } };
+
 subtest 'pre-deploy refuses an initialized cluster with no outside copy' => sub {
-	my $r = predeploy_cluster( label => 'refuse', health => { '10.0.20.5' => $OPEN } );
+	my $r = predeploy_cluster( label => 'refuse', health => { '10.0.20.5' => $OPEN }, target => $IN_CLUSTER );
 	is( $r->{rc}, 0, 'refuses, so the deploy stops before BOSH' );
 	ok( !-e $r->{file}, 'writes no key file' );
 	like( $r->{text}, qr/Refusing to deploy/, 'says it refuses' );
@@ -482,12 +490,55 @@ subtest 'pre-deploy refuses an initialized cluster with no outside copy' => sub 
 		. q{safe -T mgmt-vault set secret/lab/openbao/vault/seal/keys "$k@-"; done};
 	ok( index( $r->{text}, $copy ) >= 0, 'names the exact safe command that copies the in-cluster shares out' ) or diag $r->{text};
 	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes/, 'names the override' );
+	unlike( $r->{text}, qr/INCLUSTER/, 'never prints a share' );
 };
 
 subtest 'pre-deploy tells a sealed cluster to unseal before the copy' => sub {
-	my $r = predeploy_cluster( label => 'sealed', health => { '10.0.20.5' => $SEALED, '10.0.20.6' => $SEALED } );
+	my $r = predeploy_cluster( label => 'sealed', health => { '10.0.20.5' => $SEALED, '10.0.20.6' => $SEALED }, target => $IN_CLUSTER );
 	is( $r->{rc}, 0, 'refuses' );
 	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names the unseal step first' );
+	unlike( $r->{text}, qr/get --keys/, 'gives no copy command it could not check' );
+	ok( !$r->{target_reads}, 'reads nothing through the safe target' );
+};
+
+subtest 'pre-deploy gives no copy command when the safe target is another vault' => sub {
+	my $other = '{"initialized":true,"sealed":false,"standby":false,"cluster_id":"cluster-b"}';
+	my $r = predeploy_cluster( label => 'target-elsewhere', health => { '10.0.20.5' => $OPEN, '10.0.20.50' => $other },
+		target => { url => 'https://10.0.20.50', data => { key1 => 'OTHERONE', key2 => 'OTHERTWO', key3 => 'OTHERTHREE' } } );
+	is( $r->{rc}, 0, 'refuses' );
+	unlike( $r->{text}, qr/get --keys/, 'gives no copy command that would copy another vault\'s keys' );
+	like( $r->{text}, qr/does not reach this cluster/, 'says the target is elsewhere' );
+	like( $r->{text}, qr/genesis lab-openbao do target/, 'names the command that points it at a node' );
+	ok( !$r->{target_reads}, 'reads nothing through it' );
+};
+
+subtest 'pre-deploy gives no copy command without a safe target' => sub {
+	my $r = predeploy_cluster( label => 'no-target', health => { '10.0.20.5' => $OPEN } );
+	is( $r->{rc}, 0, 'refuses' );
+	unlike( $r->{text}, qr/get --keys/, 'gives no copy command' );
+	like( $r->{text}, qr/genesis lab-openbao do target/, 'names the command that makes the target' );
+};
+
+subtest 'pre-deploy says when the cluster holds nothing to copy' => sub {
+	my $r = predeploy_cluster( label => 'nothing', health => { '10.0.20.5' => $OPEN }, target => { url => 'https://10.0.20.5', data => {} } );
+	is( $r->{rc}, 0, 'refuses' );
+	like( $r->{text}, qr/nothing to copy/, 'says there is nothing to copy' );
+	unlike( $r->{text}, qr/get --keys/, 'gives no copy command' );
+	like( $r->{text}, qr{safe -T mgmt-vault set secret/lab/openbao/vault/seal/keys key1}, 'says how to write the shares init printed' );
+};
+
+subtest 'pre-deploy says when the cluster copy could not be read' => sub {
+	my $r = predeploy_cluster( label => 'target-denied', health => { '10.0.20.5' => $OPEN }, target => { %$IN_CLUSTER, deny => 1 } );
+	is( $r->{rc}, 0, 'refuses' );
+	like( $r->{text}, qr{could not read secret/vault/seal/keys through}, 'says the read failed' );
+	unlike( $r->{text}, qr/get --keys/, 'gives no copy command' );
+};
+
+subtest 'pre-deploy reads nothing through the safe target when the override is set' => sub {
+	local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
+	my $r = predeploy_cluster( label => 'override-target', health => { '10.0.20.5' => $OPEN }, target => $IN_CLUSTER );
+	is( $r->{rc}, 1, 'goes ahead' );
+	ok( !$r->{target_reads}, 'reads nothing through the safe target' );
 };
 
 subtest 'pre-deploy deploys an initialized cluster with a handoff record' => sub {
