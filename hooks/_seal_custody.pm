@@ -255,6 +255,45 @@ sub deploying_vault_is_cluster {
 	return %cluster_addr ? 0 : undef;
 }
 
+# genesis_unseals_after_deploy - whether Genesis core unseals this cluster {{{
+# Takes the env, the deploying vault's URL, and these options:
+#   nodes        this cluster's static IPs, from the manifest
+#   vault_nodes  further URLs the deploying vault answers on (safe status)
+#
+# Genesis core fetches unseal keys before a deploy, and unseals after it,
+# only when it decides the deploy may seal its own secrets vault.  For a
+# kit that provides the vault service, that means one of the kit's static
+# IPs is among the resolved addresses of the vault URL and of the nodes safe
+# status lists, unless genesis.unseal_vault_after_deploy says otherwise.
+# This applies the same test, so a match through openbao_domain or a
+# cluster_id alone, which Genesis core never makes, does not count.  A set
+# genesis.unseal_vault_after_deploy that is false stops it, and one that is
+# true still needs the static IP match, because Genesis then unseals the
+# deploying vault, whatever it is.  Returns 1 or 0.
+sub genesis_unseals_after_deploy {
+	my ($env, $vault_url, %o) = @_;
+
+	my $explicit = eval { $env->lookup('genesis.unseal_vault_after_deploy', undef) };
+	return 0 if defined($explicit) && !_true($explicit);
+
+	my %vault_addr = map { ($_ => 1) }
+		map { resolve_host(url_host($_)) }
+		grep { defined && !ref } ($vault_url, @{ $o{vault_nodes} // [] });
+	my @static = grep { defined } map { canonical_ip($_) } @{ $o{nodes} // [] };
+	return (grep { $vault_addr{$_} } @static) ? 1 : 0;
+}
+
+# _true - a setting's truth, where the words false, no, and off are false {{{
+sub _true {
+	my ($v) = @_;
+	return 0 unless defined $v;
+	return $v ? 1 : 0 if ref($v);
+	return 0 if $v =~ /\A\s*(?:|0|false|no|off)\s*\z/i;
+	return 1;
+}
+# }}}
+# }}}
+
 sub _cluster_id {
 	my ($health) = @_;
 	return undef unless ref($health) eq 'HASH';

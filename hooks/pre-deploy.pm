@@ -50,13 +50,34 @@ sub perform {
 
 	my $is_cluster = $service ? $self->_deploying_vault_is_cluster($service) : undef;
 
+	# Only Genesis core can unseal a cluster that is its own deploying vault,
+	# and it does that only by its own rule, so the kit defers to Genesis
+	# exactly when that rule holds. Any other proof that the deploying vault
+	# is this cluster leaves the restarted nodes with nobody to unseal them.
 	if ($is_cluster) {
-		info(
-			'[[  - #Yr{#@{!} warning} >>the deploying vault is this OpenBAO, so the kit reads no unseal '.
-			'keys from it and cannot check for a copy outside the cluster; Genesis unseals a vault '.
-			'that holds its own secrets before it writes them'
+		if ($self->_genesis_unseals($service)) {
+			info(
+				'[[  - >>the deploying vault is this OpenBAO at one of its static IPs, so Genesis core '.
+				'reads its unseal keys before the deploy and unseals it after; the kit reads nothing from it'
+			);
+			return $self->done(1);
+		}
+		info('[[  - >>the deploying vault is this OpenBAO, so the kit reads no unseal keys from it');
+		return $self->done(1) unless $initialized;
+
+		my $setting = eval { $env->lookup('genesis.unseal_vault_after_deploy', undef) };
+		my $url     = (eval { $service->url }) // 'the deploying vault';
+		return $self->_refuse(
+			'the deploying vault is this OpenBAO, and Genesis will not unseal it after the deploy',
+			(defined($setting) && !Genesis::Hook::Openbao::SealCustody::_true($setting))
+				? [ 'Genesis core unseals its own secrets vault after a deploy, but '.
+				    'genesis.unseal_vault_after_deploy is false for this environment.' ]
+				: [ 'Genesis core unseals its own secrets vault after a deploy only when one of this kit\'s '.
+				    'static IPs is an address of that vault, and the deploying vault at %s is reached through '.
+				    'another address, such as a load balancer, openbao_domain, or openbao.bosh.', $url ],
+			[ 'Give the deploying vault a node\'s static IP as its address, so that Genesis unseals this '.
+			  'cluster after the deploy.' ],
 		);
-		return $self->done(1);
 	}
 
 	# When the kit cannot tell, it reads nothing, and it refuses to deploy an
@@ -107,12 +128,13 @@ sub perform {
 }
 # }}}
 
-# _refuse_without_outside_copy - stop a deploy that would strand the shares {{{
-# Returns done(0) after naming the copy command, unless the operator set
-# OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY, in which case it says so and goes on.
-sub _refuse_without_outside_copy {
-	my ($self, $base, $service, $unsealed, $why) = @_;
-	my $env_name = $self->env->name;
+# _refuse - stop a deploy that would leave nobody able to unseal the cluster {{{
+# Takes the reason, which completes "this cluster is initialized and ...",
+# and the paragraphs of advice, each a format and its arguments. Returns
+# done(0), unless the operator set OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY, in
+# which case it says so and returns done(1).
+sub _refuse {
+	my ($self, $why, @advice) = @_;
 
 	if (($ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} // '') =~ /\A(?:1|y|yes|true)\z/i) {
 		info(
@@ -124,6 +146,22 @@ sub _refuse_without_outside_copy {
 		return $self->done(1);
 	}
 
+	info('[[  - #R{#@{x} error} >>Refusing to deploy, because this cluster is initialized and %s.', $why);
+	info('[[    >>' . $_->[0], @{$_}[1 .. $#$_]) for @advice;
+	info(
+		'[[    >>To deploy without a usable copy outside the cluster, set %s and enter the keys by '.
+		'hand at each unseal.',
+		'OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes'
+	);
+	return $self->done(0);
+}
+# }}}
+
+# _refuse_without_outside_copy - refuse, and say how to copy the shares out {{{
+sub _refuse_without_outside_copy {
+	my ($self, $base, $service, $unsealed, $why) = @_;
+	my $env_name = $self->env->name;
+
 	my $dest = defined($base) ? $base : "secret/$env_name/openbao/";
 	$dest =~ s{\A/+}{};
 	my $target = (eval { $service->name } // '') || '<deploying-vault-target>';
@@ -134,29 +172,18 @@ sub _refuse_without_outside_copy {
 		$env_name, $env_name, $target, $dest
 	);
 
-	info('[[  - #R{#@{x} error} >>Refusing to deploy, because this cluster is initialized and %s.', $why);
-	info(
-		'[[    >>This kit never reads unseal keys from inside the cluster they unseal, so a deploy '.
-		'now would leave it with no usable copy. It looked for the keys at %s and for a handoff '.
-		'record at %s in the deploying vault.',
-		$dest . 'vault/seal/keys', $dest . 'vault/seal/handoff'
+	return $self->_refuse($why,
+		[ 'This kit never reads unseal keys from inside the cluster they unseal, so a deploy '.
+		  'now would leave it with no usable copy. It looked for the keys at %s and for a handoff '.
+		  'record at %s in the deploying vault.', $dest . 'vault/seal/keys', $dest . 'vault/seal/handoff' ],
+		($unsealed ? () : [ 'Unseal this cluster first, so its own copy can be read:%s', "\n\n      genesis $env_name do unseal\n" ]),
+		[ 'Copy the shares that kit 1.2 and earlier kept in the cluster to the deploying vault:%s', "\n\n      $copy\n" ],
+		[ 'Then deploy again.' ],
 	);
-	info(
-		'[[    >>Unseal this cluster first, so its own copy can be read:%s',
-		"\n\n      genesis $env_name do unseal\n"
-	) unless $unsealed;
-	info(
-		'[[    >>Copy the shares that kit 1.2 and earlier kept in the cluster to the deploying vault:%s',
-		"\n\n      $copy\n"
-	);
-	info(
-		'[[    >>Then check that both copies match and deploy again. To deploy without a copy '.
-		'outside the cluster, set %s and enter the keys by hand at each unseal.',
-		'OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes'
-	);
-	return $self->done(0);
 }
+# }}}
 
+# _true - a sys/health boolean {{{
 sub _true {
 	my ($v) = @_;
 	return 0 unless defined $v;
@@ -173,6 +200,17 @@ sub _deploying_vault_is_cluster {
 		nodes       => [ $self->_node_ips ],
 		vault_nodes => [ $service->can('nodes') ? eval { $service->nodes } : () ],
 		health      => sub { $self->_health(@_) },
+	);
+}
+# }}}
+
+# _genesis_unseals - whether Genesis core unseals this cluster after the deploy {{{
+sub _genesis_unseals {
+	my ($self, $service) = @_;
+	return Genesis::Hook::Openbao::SealCustody::genesis_unseals_after_deploy(
+		$self->env, scalar(eval { $service->url }),
+		nodes       => [ $self->_node_ips ],
+		vault_nodes => [ $service->can('nodes') ? eval { $service->nodes } : () ],
 	);
 }
 # }}}

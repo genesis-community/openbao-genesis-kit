@@ -39,6 +39,7 @@ package MockEnv {
 	sub name { 'lab-openbao' }
 	sub lookup {
 		my ( $self, $key, $default ) = @_;
+		return $self->{params}{$key} if exists $self->{params}{$key};
 		my ($name) = $key =~ /^params\.(.+)$/;
 		return exists $self->{params}{$name} ? $self->{params}{$name} : $default;
 	}
@@ -115,6 +116,38 @@ subtest 'it cannot tell when either side has no address' => sub {
 	is( is_cluster( MockEnv->new, undef, nodes => \@NODES ), undef, 'there is no deploying vault URL' );
 	is( is_cluster( MockEnv->new( openbao_domain => 'nowhere.invalid' ), 'https://10.99.0.10', nodes => [] ), undef,
 		'no node address and no resolvable domain' );
+};
+
+# --- genesis_unseals_after_deploy: the rule Genesis core itself applies ---------
+
+sub genesis_unseals { Genesis::Hook::Openbao::SealCustody::genesis_unseals_after_deploy(@_) }
+
+subtest 'Genesis unseals a vault after its deploy only at one of the static IPs' => sub {
+	is( genesis_unseals( MockEnv->new, 'https://10.0.20.5:8200', nodes => \@NODES ), 1, 'a static IP' );
+	is( genesis_unseals( MockEnv->new, 'https://vault.mgmt.example', nodes => \@NODES ), 1, 'a name that resolves to a static IP' );
+	is( genesis_unseals( MockEnv->new, 'https://10.99.0.10', nodes => \@NODES, vault_nodes => ['https://10.0.20.6:8200'] ), 1,
+		'a node that safe status lists for the deploying vault' );
+	is( genesis_unseals( MockEnv->new, 'https://openbao.bosh', nodes => \@NODES ), 0, 'not through the openbao.bosh default domain' );
+	is( genesis_unseals( MockEnv->new( openbao_domain => 'vault.lb.example' ), 'https://vault.lb.example', nodes => \@NODES ), 0,
+		'not through openbao_domain' );
+	my $health = sub { { cluster_id => 'cluster-a' } };
+	is( genesis_unseals( MockEnv->new, 'https://vault.lb.example', nodes => \@NODES, health => $health ), 0,
+		'not through a matching cluster_id' );
+	is( genesis_unseals( MockEnv->new, 'https://10.99.0.10', nodes => \@NODES ), 0, 'not at another address' );
+	is( genesis_unseals( MockEnv->new, undef, nodes => \@NODES ), 0, 'not without a URL' );
+	is( genesis_unseals( MockEnv->new, 'https://10.0.20.5', nodes => [] ), 0, 'not without static IPs' );
+};
+
+subtest 'genesis.unseal_vault_after_deploy set to false stops Genesis from unsealing' => sub {
+	require JSON::PP;
+	for my $case ( [ 'a YAML false', JSON::PP::false() ], [ 'zero', 0 ], [ 'the word false', 'false' ], [ 'the word no', 'no' ], [ 'an empty value', '' ] ) {
+		my ( $label, $value ) = @$case;
+		is( genesis_unseals( MockEnv->new( 'genesis.unseal_vault_after_deploy' => $value ), 'https://10.0.20.5', nodes => \@NODES ), 0, $label );
+	}
+	is( genesis_unseals( MockEnv->new( 'genesis.unseal_vault_after_deploy' => JSON::PP::true() ), 'https://10.0.20.5', nodes => \@NODES ), 1,
+		'set to true, Genesis still needs a static IP match, and has one here' );
+	is( genesis_unseals( MockEnv->new( 'genesis.unseal_vault_after_deploy' => JSON::PP::true() ), 'https://10.99.0.10', nodes => \@NODES ), 0,
+		'set to true, Genesis unseals the deploying vault, which is not proven to be this cluster' );
 };
 
 done_testing;

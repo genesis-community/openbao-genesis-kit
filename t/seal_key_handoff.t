@@ -241,8 +241,11 @@ package MockPreEnv {
 	sub secrets_store { $_[0]->{store} }
 	sub lookup {
 		my ( $self, $key, $default ) = @_;
-		return $key eq 'params.openbao_domain' && defined $self->{domain} ? $self->{domain} : $default;
+		return $self->{domain} if $key eq 'params.openbao_domain' && defined $self->{domain};
+		return $self->{unseal_after} if $key eq 'genesis.unseal_vault_after_deploy' && exists $self->{unseal_after};
+		return $default;
 	}
+	sub exodus_lookup { my ( $self, $key, $default ) = @_; return $self->{exodus} // $default }
 	sub manifest_lookup {
 		my ( $self, $key, $default ) = @_;
 		return $default unless $key eq 'instance_groups';
@@ -394,6 +397,7 @@ subtest 'pre-deploy reads nothing from a load balancer in front of this cluster'
 	};
 	my $r = predeploy_against( label => 'lb', url => 'https://10.0.20.50' );
 	ok( !$r->{reads}, 'never reads a vault with this cluster\'s cluster_id' );
+	is( $r->{rc}, 0, 'refuses, because Genesis core will not unseal a cluster it reaches through another address' );
 };
 
 # --- pre-deploy: refuses to deploy an initialized cluster with no outside copy -----------
@@ -423,7 +427,12 @@ sub predeploy_cluster {
 		push @messages, @_ ? sprintf( $fmt, @_ ) : $fmt;
 	};
 	my $service = MockService->new( url => $o{url} // 'https://10.99.0.10:8200', data => $o{data} // {}, handoff => $o{handoff} );
-	my $env     = MockPreEnv->new( store => MockStore->new( service => $service ), domain => $o{domain} );
+	my $env     = MockPreEnv->new(
+		store  => MockStore->new( service => $service ),
+		domain => $o{domain},
+		exodus => $o{exodus},
+		( exists $o{unseal_after} ? ( unseal_after => $o{unseal_after} ) : () ),
+	);
 	my $self    = bless { env => $env }, 'Genesis::Hook::PreDeploy::Openbao';
 	my $rc      = $self->perform;
 	return { rc => $rc, file => $file, reads => $service->{reads}, text => join( "\n", @messages ) };
@@ -483,6 +492,65 @@ subtest 'pre-deploy leaves a self-hosted cluster to Genesis' => sub {
 	is( $r->{rc}, 1, 'goes ahead' );
 	ok( !$r->{reads}, 'reads nothing from this cluster' );
 	like( $r->{text}, qr/Genesis/, 'says Genesis unseals a vault that holds its own secrets' );
+};
+
+# Genesis core unseals a vault after its deploy only when one of the kit's
+# static IPs is an address of the deploying vault, and only while
+# genesis.unseal_vault_after_deploy is not false. Any other proof that the
+# deploying vault is this cluster leaves nothing to unseal the restarted
+# nodes, so pre-deploy refuses.
+
+subtest 'pre-deploy refuses a cluster that only its cluster_id ties to the deploying vault' => sub {
+	my $r = predeploy_cluster( label => 'self-id', url => 'https://10.0.20.50',
+		health => { '10.0.20.50' => $OPEN, '10.0.20.5' => $OPEN } );
+	is( $r->{rc}, 0, 'refuses, so the deploy stops before BOSH' );
+	ok( !$r->{reads}, 'reads nothing from this cluster' );
+	ok( !-e $r->{file}, 'writes no key file' );
+	like( $r->{text}, qr/Refusing to deploy/, 'says it refuses' );
+	like( $r->{text}, qr/Genesis will not unseal it/, 'says Genesis will not unseal it' );
+	like( $r->{text}, qr/static IP/, 'names the static IP rule Genesis applies' );
+	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes/, 'names the override' );
+};
+
+subtest 'pre-deploy refuses a cluster that only openbao_domain ties to the deploying vault' => sub {
+	local $DNS{'vault.vip.example'} = ['10.0.20.200'];
+	my $r = predeploy_cluster( label => 'self-domain', url => 'https://vault.vip.example', domain => 'vault.vip.example',
+		health => { '10.0.20.5' => $OPEN } );
+	is( $r->{rc}, 0, 'refuses' );
+	ok( !$r->{reads}, 'reads nothing from this cluster' );
+	like( $r->{text}, qr/Genesis will not unseal it/, 'says Genesis will not unseal it' );
+};
+
+subtest 'pre-deploy refuses a cluster that only the openbao.bosh default ties to the deploying vault' => sub {
+	local $DNS{'openbao.bosh'} = ['10.0.20.200'];
+	my $r = predeploy_cluster( label => 'self-default', url => 'https://openbao.bosh', health => { '10.0.20.5' => $OPEN } );
+	is( $r->{rc}, 0, 'refuses' );
+	ok( !$r->{reads}, 'reads nothing from this cluster' );
+};
+
+subtest 'pre-deploy refuses a static IP match when genesis.unseal_vault_after_deploy is false' => sub {
+	my $r = predeploy_cluster( label => 'self-off', url => 'https://10.0.20.5', unseal_after => 0,
+		health => { '10.0.20.5' => $OPEN } );
+	is( $r->{rc}, 0, 'refuses' );
+	ok( !$r->{reads}, 'reads nothing from this cluster' );
+	like( $r->{text}, qr/genesis\.unseal_vault_after_deploy/, 'names the setting' );
+};
+
+subtest 'pre-deploy deploys a self-hosted cluster that is not initialized yet' => sub {
+	local $DNS{'openbao.bosh'} = ['10.0.20.200'];
+	my $r = predeploy_cluster( label => 'self-fresh', url => 'https://openbao.bosh',
+		health => { '10.0.20.5' => $FRESH, '10.0.20.6' => $FRESH, '10.0.20.7' => $FRESH } );
+	is( $r->{rc}, 1, 'goes ahead, because there are no shares to keep yet' );
+	ok( !$r->{reads}, 'reads nothing' );
+};
+
+subtest 'pre-deploy deploys a cluster_id match when the override is set' => sub {
+	local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
+	my $r = predeploy_cluster( label => 'self-override', url => 'https://10.0.20.50',
+		health => { '10.0.20.50' => $OPEN, '10.0.20.5' => $OPEN } );
+	is( $r->{rc}, 1, 'goes ahead' );
+	ok( !$r->{reads}, 'still reads nothing from this cluster' );
+	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY/, 'says why' );
 };
 
 done_testing;
