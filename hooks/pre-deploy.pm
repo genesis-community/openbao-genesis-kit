@@ -488,10 +488,12 @@ sub _genesis_unseals {
 # }}}
 
 # _genesis_unseals_every_node - whether the running Genesis unseals every node {{{
-# Genesis 3.2.0 unseals its own secrets vault with one safe unseal, which
-# reaches only the node it targets unless safe finds Strongbox.  Genesis
-# commit 3881533f added Genesis::Env::_unseal_secrets_vault_cluster, which
-# unseals every node and waits for a leader, so that method is the test.
+# Older Genesis builds, such as the 3.2.0 release candidate tags, unseal
+# their own secrets vault with one safe unseal, which reaches only the
+# node it targets unless safe finds Strongbox.  The 3.2.0 build on our
+# bastions, 26377daa54, already has commit 3881533f, which added
+# Genesis::Env::_unseal_secrets_vault_cluster. That method unseals every
+# node and waits for a leader, so its presence is the test.
 sub _genesis_unseals_every_node {
 	return 0 unless eval { require Genesis::Env; 1 };
 	return Genesis::Env->can('_unseal_secrets_vault_cluster') ? 1 : 0;

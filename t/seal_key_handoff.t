@@ -593,10 +593,10 @@ subtest 'pre-deploy refuses when it cannot tell where the deploying vault is' =>
 
 # Genesis core unseals every node of its own secrets vault after a deploy
 # only from commit 3881533f on, which added
-# Genesis::Env::_unseal_secrets_vault_cluster. Genesis 3.2.0 lacks it and
-# unseals one node, which leaves the rest of a restarted cluster sealed.
-# without_every_node runs a test with that method hidden, so a newer
-# library reaches the same path 3.2.0 does.
+# Genesis::Env::_unseal_secrets_vault_cluster. Older builds, such as the
+# 3.2.0 release candidate tags, lack it and unseal one node, which leaves
+# the rest of a restarted cluster sealed. without_every_node runs a test
+# with that method hidden, so a newer library reaches the same path they do.
 require Genesis::Env;
 my $UNSEALS_EVERY_NODE = Genesis::Env->can('_unseal_secrets_vault_cluster') ? 1 : 0;
 sub without_every_node {
