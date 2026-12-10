@@ -8,7 +8,7 @@ BEGIN {push @INC, $ENV{GENESIS_LIB} ? $ENV{GENESIS_LIB} : $ENV{HOME}.'/.genesis/
 
 use parent qw(Genesis::Hook::PostDeploy);
 
-use Genesis qw/info run/;
+use Genesis qw/info run read_json_from/;
 # Note: Service::Vault is a Genesis framework module for safe CLI interactions.
 # It works with OpenBAO unchanged since the APIs are compatible.
 use Service::Vault;
@@ -398,26 +398,37 @@ sub _backoff_sleep {
 	sleep($seconds);
 }
 
+# _node_ips - IPs of the deployment's nodes, one per VM {{{
+# Asks BOSH through the env's own connection, as every other hook does, so
+# it needs no ~/.bosh/config alias for the director. A VM that BOSH gives no
+# IP for is listed as undef. Returns undef when BOSH cannot list the VMs.
+sub _node_ips {
+	my ($self) = @_;
+	my ($vms, $rc) = eval { read_json_from($self->env->bosh->execute('vms', '--json')) };
+	return undef if $@ || $rc || ref($vms) ne 'HASH';
+	my @rows = eval { grep { ref($_) eq 'HASH' } @{ $vms->{Tables}[0]{Rows} } };
+	return undef unless @rows;
+	return [ map { ref($_->{ips}) eq 'ARRAY' ? $_->{ips}[0] : $_->{ips} } @rows ];
+}
+
+# }}}
+
 sub _ensure_target {
 	my ($self) = @_;
 
-	# Check if the target already works (exit code 2 is fine — means
-	# sealed/uninitialized but reachable; no output means unreachable)
+	# Check if the target already works. A sealed or uninitialized node
+	# still prints its status, though safe exits non-zero for it; no output
+	# means the target is missing or unreachable.
 	my ($check_out) = run({ stderr => 0 },
 		'safe', '-T', $ENV{GENESIS_ENVIRONMENT}, 'vault', 'status', '-format=json'
 	);
 	return if $check_out;
 
 	# Discover OpenBAO VMs via BOSH and create the safe target
-	my ($bosh_out, $bosh_rc) = run({ stderr => 0 },
-		'bosh', '-e', $self->env->bosh->alias, '-d', $self->env->bosh->deployment,
-		'vms', '--json'
-	);
-	return unless $bosh_rc == 0 && $bosh_out;
+	my $ips = $self->_node_ips or return;
 
 	eval {
-		my $data = JSON::PP::decode_json($bosh_out);
-		my @ips = map {$_->{ips}} @{$data->{Tables}[0]{Rows}};
+		my @ips = grep {$_} @$ips;
 
 		# Naming the cluster must not make it safe's current target, which
 		# Genesis checks before every command.

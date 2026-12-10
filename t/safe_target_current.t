@@ -14,6 +14,8 @@ use warnings;
 use FindBin;
 use Test::More;
 use JSON::PP;
+use lib "$FindBin::Bin/lib";
+use FakeBosh;
 
 require "$FindBin::Bin/../hooks/post-deploy.pm";
 
@@ -104,31 +106,56 @@ subtest 'reports a failure to name the cluster when no target can be put back' =
 
 # --- post-deploy -------------------------------------------------------------------
 
-package MockBosh { sub new { bless {}, shift } sub alias { 'lab' } sub deployment { 'lab-openbao' } }
 package MockVault { sub new { bless {}, shift } sub name { 'mgmt-vault' } }
-package MockEnv   { sub new { bless {}, shift } sub bosh { MockBosh->new } sub vault { MockVault->new } }
+package MockEnv   { sub new { my ( $c, %a ) = @_; bless {%a}, $c } sub bosh { $_[0]{bosh} } sub vault { MockVault->new } }
 package main;
 
-subtest 'post-deploy names a new cluster without moving the current target' => sub {
+# ensure_target - run post-deploy's _ensure_target for a fresh env, which
+# has no safe target yet. safe says so on stderr and exits 1, and a raw
+# bosh call fails the way it does when ~/.bosh/config has no alias for the
+# director.
+sub ensure_target {
+	my (%o) = @_;
 	no strict 'refs';
 	no warnings 'redefine', 'once';
 	local $ENV{GENESIS_ENVIRONMENT} = 'lab-openbao';
 	my ( $state, $run ) = fake_safe_targets( current => 'ocfp-lab-mgmt', targets => [ 'ocfp-lab-mgmt', 'mgmt-vault' ] );
+	my @raw_bosh;
 	local *Genesis::Hook::PostDeploy::Openbao::run = sub {
-		my $opts = ref( $_[0] ) eq 'HASH' ? $_[0] : {};
-		my $cmd  = join( ' ', grep { !ref } @_ );
-		return ( '', 1, '' ) if $cmd =~ /vault status/;
-		return ( encode_json( { Tables => [ { Rows => [ { ips => '10.0.20.5' }, { ips => '10.0.24.5' } ] } ] } ), 0, '' )
-			if $cmd =~ /^bosh .* vms --json$/;
+		my $cmd = join( ' ', grep { !ref } @_ );
+		return ( '', 1, "!! Target 'lab-openbao' (from -T) not found in ~/.saferc\n" ) if $cmd =~ /vault status/;
+		if ( $cmd =~ /^bosh\b/ ) {
+			push @raw_bosh, $cmd;
+			return ( FakeBosh::unknown_alias_json('ocfp-lab-mgmt'), 1, '' );
+		}
 		return $run->(@_);
 	};
-	local *Genesis::Hook::PostDeploy::Openbao::info = sub { };
-	local *Genesis::Hook::PostDeploy::Openbao::env  = sub { MockEnv->new };
+	my @messages;
+	local *Genesis::Hook::PostDeploy::Openbao::info = sub { my $f = shift // ''; push @messages, @_ ? sprintf( $f, @_ ) : $f };
+	my $bosh = FakeBosh->new( %{ $o{bosh} // { ips => [ '10.0.20.5', '10.0.24.5' ] } } );
+	local *Genesis::Hook::PostDeploy::Openbao::env = sub { MockEnv->new( bosh => $bosh ) };
 
 	bless( {}, 'Genesis::Hook::PostDeploy::Openbao' )->_ensure_target;
+	return { state => $state, raw_bosh => \@raw_bosh, bosh => [ $bosh->calls ], messages => \@messages };
+}
 
-	is( $state->{targets}{'lab-openbao'}, 'https://10.0.20.5', 'points the alias at the first node' );
-	is( $state->{current}, 'ocfp-lab-mgmt', 'leaves the earlier target current' );
+subtest 'post-deploy names a new cluster without moving the current target' => sub {
+	my $r = ensure_target();
+	is( $r->{state}{targets}{'lab-openbao'}, 'https://10.0.20.5', 'points the alias at the first node' );
+	is( $r->{state}{current}, 'ocfp-lab-mgmt', 'leaves the earlier target current' );
+};
+
+subtest 'post-deploy finds the nodes through the env BOSH connection' => sub {
+	my $r = ensure_target();
+	is_deeply( $r->{bosh}, ['vms --json'], 'lists the VMs through env->bosh->execute' );
+	is_deeply( $r->{raw_bosh}, [], 'never runs bosh itself with an alias that ~/.bosh/config may lack' );
+	is( $r->{state}{targets}{'lab-openbao'}, 'https://10.0.20.5', 'names the cluster' );
+};
+
+subtest 'post-deploy names nothing when BOSH cannot list the nodes' => sub {
+	my $r = ensure_target( bosh => { fail => [ FakeBosh::unknown_alias_json('ocfp-lab-mgmt'), 1, '' ] } );
+	ok( !exists $r->{state}{targets}{'lab-openbao'}, 'names no target' );
+	is( $r->{state}{current}, 'ocfp-lab-mgmt', 'leaves the current target alone' );
 };
 
 done_testing;
