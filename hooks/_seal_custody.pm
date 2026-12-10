@@ -11,6 +11,8 @@ package Genesis::Hook::Openbao::SealCustody;
 
 use v5.20;
 use warnings;
+use Digest::SHA qw(sha256_hex);
+use MIME::Base64 qw(decode_base64);
 
 our $DEFAULT_THRESHOLD = 3;
 our $MIN_HOLDERS       = 3;
@@ -31,7 +33,7 @@ sub seal_holder_errors {
 	return ('params.seal_holders must be a list of holders, each with name, fingerprint, and pgp_public_key')
 		unless ref($holders) eq 'ARRAY';
 
-	my (@errors, %first_with);
+	my (@errors, %first_with, %first_key);
 	for my $i (0 .. $#$holders) {
 		my $n      = $i + 1;
 		my $holder = $holders->[$i];
@@ -58,9 +60,19 @@ sub seal_holder_errors {
 			}
 		}
 
-		push @errors, "$label has a pgp_public_key that is not base64 of the binary key, with no spaces or line breaks"
-			if _present($holder->{pgp_public_key})
-			&& $holder->{pgp_public_key} !~ m{\A[A-Za-z0-9+/]+={0,2}\z};
+		if (_present($holder->{pgp_public_key})) {
+			push @errors, "$label has a pgp_public_key that is not base64 of the binary key, with no spaces or line breaks"
+				if $holder->{pgp_public_key} !~ m{\A[A-Za-z0-9+/]+={0,2}\z};
+
+			# The fingerprint is only a label the kit never checks against the
+			# key, so the key itself is what tells two holders apart.
+			my $identity = pgp_key_identity($holder->{pgp_public_key});
+			if (my $other = $first_key{$identity}) {
+				push @errors, "holders $other and $n share a pgp_public_key, so one person would hold two shares";
+			} else {
+				$first_key{$identity} = $n;
+			}
+		}
 	}
 
 	my $count = scalar(@$holders);
@@ -68,11 +80,60 @@ sub seal_holder_errors {
 		if $count < $MIN_HOLDERS;
 
 	my $t = defined($threshold) ? $threshold : $DEFAULT_THRESHOLD;
+	my $whole = !ref($t) && $t =~ /\A[0-9]+\z/;
 	push @errors, "params.seal_threshold must be a whole number between 2 and $count, the number of holders"
-		unless !ref($t) && $t =~ /\A[0-9]+\z/ && $t >= 2 && $t <= $count;
+		unless $whole && $t >= 2 && $t <= $count;
+
+	my $distinct = scalar(keys %first_key);
+	push @errors, "params.seal_threshold of $t is more than the $distinct distinct holder keys, so no quorum of different people can unseal"
+		if $whole && $t <= $count && $distinct < $count && $t > $distinct;
 
 	return @errors;
 }
+# }}}
+
+# pgp_key_identity - what makes two holder keys the same key {{{
+# Takes a pgp_public_key param.  Whitespace is ignored and the base64 is
+# decoded.  When the export starts with an OpenPGP public-key packet (tag 6),
+# that packet's body is the identity, so one key exported twice with
+# different signatures or user IDs still counts once.  Anything else is
+# compared as the whole decoded export.  Returns a digest, never the key.
+sub pgp_key_identity {
+	my ($key) = @_;
+	(my $compact = $key // '') =~ s/\s+//g;
+	my $bytes = decode_base64($compact);
+	my $primary = _first_packet_body($bytes, 6);
+	return sha256_hex(defined($primary) ? "primary:$primary" : "export:$bytes");
+}
+
+# _first_packet_body - the body of the first packet when it has the given tag {{{
+sub _first_packet_body {
+	my ($bytes, $want) = @_;
+	return undef unless defined($bytes) && length($bytes) >= 2;
+	my @b = unpack('C*', substr($bytes, 0, 6));
+	my $head = $b[0];
+	return undef unless $head & 0x80;
+
+	my ($tag, $len, $off);
+	if ($head & 0x40) {    # new format
+		$tag = $head & 0x3F;
+		my $o1 = $b[1] // return undef;
+		if ($o1 < 192)     { ($len, $off) = ($o1, 2) }
+		elsif ($o1 < 224)  { return undef unless defined $b[2]; ($len, $off) = ((($o1 - 192) << 8) + $b[2] + 192, 3) }
+		elsif ($o1 == 255) { return undef unless defined $b[5]; ($len, $off) = (unpack('N', substr($bytes, 2, 4)), 6) }
+		else               { return undef }    # partial lengths never frame a key packet
+	} else {                 # old format
+		$tag = ($head >> 2) & 0x0F;
+		my $type = $head & 0x03;
+		if    ($type == 0) { ($len, $off) = ($b[1], 2) }
+		elsif ($type == 1) { return undef unless defined $b[2]; ($len, $off) = (unpack('n', substr($bytes, 1, 2)), 3) }
+		elsif ($type == 2) { return undef unless defined $b[4]; ($len, $off) = (unpack('N', substr($bytes, 1, 4)), 5) }
+		else               { return undef }
+	}
+	return undef unless $tag == $want && $off + $len <= length($bytes);
+	return substr($bytes, $off, $len);
+}
+# }}}
 # }}}
 
 # seal_threshold - the threshold holder mode uses {{{

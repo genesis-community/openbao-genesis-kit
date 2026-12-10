@@ -102,6 +102,35 @@ subtest 'two holders cannot share a fingerprint' => sub {
 	has_error( [ $errors_for->( $list, 2 ) ], qr/holders 1 and 3 share a fingerprint/, 'refuses the duplicate, ignoring case' );
 };
 
+subtest 'two holders cannot share a key under different fingerprints' => sub {
+	my $list = holders(3);
+	$list->[2]{pgp_public_key} = $list->[0]{pgp_public_key};
+	has_error( [ $errors_for->( $list, 2 ) ], qr/holders 1 and 3 share a pgp_public_key/, 'refuses the same key twice' );
+};
+
+# A new-format OpenPGP packet: the tag byte, a one-octet length, the body.
+sub packet { my ( $tag, $body ) = @_; return chr( 0xC0 | $tag ) . chr( length $body ) . $body }
+
+subtest 'the same primary key exported twice counts as one holder' => sub {
+	require MIME::Base64;
+	my $primary = packet( 6, "\x04throwaway-primary-key-material" );
+	my $list    = holders(3);
+	$list->[0]{pgp_public_key} = MIME::Base64::encode_base64( $primary . packet( 13, 'Holder <a@example.test>' ), '' );
+	$list->[1]{pgp_public_key} = MIME::Base64::encode_base64( $primary . packet( 13, 'Holder <b@example.test>' ), '' );
+	has_error( [ $errors_for->( $list, 2 ) ], qr/holders 1 and 2 share a pgp_public_key/, 'compares the primary key packet, not the whole export' );
+
+	$list->[1]{pgp_public_key} = MIME::Base64::encode_base64( packet( 6, "\x04another-primary-key" ) . packet( 13, 'B' ), '' );
+	is_deeply( [ $errors_for->( $list, 2 ) ], [], 'different primary keys pass' );
+};
+
+subtest 'the threshold cannot exceed the distinct holders' => sub {
+	my $list = holders(4);
+	$list->[3]{pgp_public_key} = $list->[0]{pgp_public_key};
+	has_error( [ $errors_for->( $list, 4 ) ], qr/seal_threshold of 4 is more than the 3 distinct holder keys/, 'refuses 4 of 3 distinct' );
+	my @errors = $errors_for->( $list, 3 );
+	ok( !( grep {/distinct holder keys/} @errors ), 'a threshold the distinct keys can meet only reports the duplicate' );
+};
+
 subtest 'a key must be base64 with no spaces or line breaks' => sub {
 	my $list = holders(3);
 	$list->[1]{pgp_public_key} = "dGhyb3dh\nd2F5";

@@ -105,7 +105,7 @@ The following features are supported by this kit:
   serving certificate with a SAN other than `openbao_domain`. A mismatch makes
   `retry_join` fail TLS verification and the cluster never forms HA.
 
-- `seal_holders` - These are the people who each hold one unseal share. When this is set, init has OpenBAO encrypt each share to its holder's PGP key, so no plain share ever exists. Each holder is a map with a `name`, a `fingerprint`, and a `pgp_public_key`. The fingerprint is the 40 hex characters of the holder's key, and the kit records it next to the share so each holder can confirm which key their share was encrypted to. The key is the base64 form of the holder's binary, unarmored public key on one line, which `gpg --export <fingerprint> | base64 | tr -d '\n'` prints. Holder N receives share N. The check hook refuses a list with fewer than three holders, a holder with a missing field, a fingerprint that is not 40 hex characters, two holders with the same fingerprint, and a key that is not base64 on one line. It is unset by default, which keeps the default mode that [Unseal Key Custody](#unseal-key-custody) describes.
+- `seal_holders` - These are the people who each hold one unseal share. When this is set, init has OpenBAO encrypt each share to its holder's PGP key, so no plain share ever exists. Each holder is a map with a `name`, a `fingerprint`, and a `pgp_public_key`. The fingerprint is the 40 hex characters of the holder's key, and the kit records it next to the share so each holder can confirm which key their share was encrypted to. The key is the base64 form of the holder's binary, unarmored public key on one line, which `gpg --export <fingerprint> | base64 | tr -d '\n'` prints. Holder N receives share N. The check hook refuses a list with fewer than three holders, a holder with a missing field, a fingerprint that is not 40 hex characters, two holders with the same fingerprint, two holders with the same key, and a key that is not base64 on one line. It compares keys by their primary key packet, so one key exported twice with different signatures still counts as the same key. It is unset by default, which keeps the default mode that [Unseal Key Custody](#unseal-key-custody) describes.
 
   ```yaml
   params:
@@ -122,7 +122,7 @@ The following features are supported by this kit:
     seal_threshold: 2
   ```
 
-- `seal_threshold` - This is how many holders it takes to unseal the cluster. Only holder mode uses it, so the check hook refuses it without `seal_holders`. It must be a whole number from 2 up to the number of holders, and it defaults to `3`.
+- `seal_threshold` - This is how many holders it takes to unseal the cluster. Only holder mode uses it, so the check hook refuses it without `seal_holders`. It must be a whole number from 2 up to the number of holders, and no more than the number of different holder keys, and it defaults to `3`.
 
 ## OCFP-specific Parameters
 
