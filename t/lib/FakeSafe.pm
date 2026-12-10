@@ -13,6 +13,7 @@ package FakeSafe;
 #     { data => { key => value } }   a secret
 #     'denied'                       the vault refuses the read (403)
 #     'failed'                       the vault does not answer
+#     'gone'                         exists finds it, and then get fails
 #   and any other path holds nothing. Leading slashes do not matter.
 #
 #   FakeSafe::vault($url) is a real Service::Vault for that target.
@@ -91,6 +92,10 @@ sub fail   { print STDERR "!! Get \\"https://10.99.0.10:8200/v1/\$path\\": dial 
 if ( \$cmd eq 'exists' || \$cmd eq 'get' ) {
 	refuse() if defined(\$what) && !ref(\$what) && \$what eq 'denied';
 	fail()   if defined(\$what) && !ref(\$what) && \$what eq 'failed';
+	if ( defined(\$what) && !ref(\$what) && \$what eq 'gone' ) {
+		exit 0 if \$cmd eq 'exists';
+		fail();
+	}
 	unless ( ref(\$what) eq 'HASH' ) {
 		exit 1 if \$cmd eq 'exists';
 		print STDERR "!! no secret exists at path `\$path`\\n";

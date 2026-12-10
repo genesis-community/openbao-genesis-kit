@@ -833,6 +833,19 @@ subtest 'seal_key_report takes shares of the lengths OpenBao makes, in hex or ba
 	is_deeply( $r->{bad}, [qw/key5 key6 key7 key8 key9 key10 key11 key12/], 'names every other value as unusable' );
 	is( scalar( Genesis::Hook::Openbao::SealCustody::unmatched_keys( \%data, {} ) ), 4,
 		'compares only the shares with another copy' );
+
+	# Forty-four hex letters also make a base64 share of 33 bytes, and that
+	# value compares as base64, never as hex.
+	my $b64 = 'deadbeef' x 5 . 'cafe';
+	my $hex = unpack( 'H*', MIME::Base64::decode_base64($b64) );
+	is( length($hex), 66, 'the hex-letter value decodes to a share' );
+	$r = Genesis::Hook::Openbao::SealCustody::seal_key_report( { key1 => $hex, key2 => $b64 } );
+	is( scalar @{ $r->{keys} }, 1, 'counts one share given in hex and in hex-letter base64 once' );
+	is( scalar( Genesis::Hook::Openbao::SealCustody::unmatched_keys( { key1 => $b64 },
+		Genesis::Hook::Openbao::SealCustody::share_digests( { key1 => $hex } ) ) ), 0,
+		'and matches the hex copy of it' );
+	$r = Genesis::Hook::Openbao::SealCustody::seal_key_report( { key1 => MIME::Base64::encode_base64( 'd' x 31, '' ) } );
+	is_deeply( $r->{bad}, ['key1'], 'refuses base64 of 31 bytes' );
 };
 
 # --- pre-deploy: a read that fails is not a copy that is missing -----------------
@@ -907,6 +920,13 @@ for my $kind (@VAULT_KINDS) {
 		is_deeply( [ Genesis::Hook::Openbao::SealCustody::secret_exists( $v, 'secret/nothing' ) ], [ 0, undef ], 'secret_exists finds nothing' );
 		is_deeply( [ Genesis::Hook::Openbao::SealCustody::secret_exists( $v, 'secret/denied' ) ], [ undef, 'denied' ], 'secret_exists says denied' );
 		is_deeply( [ Genesis::Hook::Openbao::SealCustody::secret_exists( $v, 'secret/failed' ) ], [ undef, 'failed' ], 'secret_exists says failed' );
+		FakeSafe::stop();
+	};
+
+	subtest "read_secret says a read failed when the secret is there but get answers nothing ($what)" => sub {
+		my $v = real_vault( $class, $KEYS => 'gone' );
+		is_deeply( [ Genesis::Hook::Openbao::SealCustody::read_secret( $v, $KEYS ) ], [ undef, 'failed' ],
+			'a secret that safe exists found is never read as nothing stored' );
 		FakeSafe::stop();
 	};
 
