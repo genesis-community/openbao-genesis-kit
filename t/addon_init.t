@@ -85,6 +85,11 @@ package MockProvider {
 			$self->{store}{ $args[1] }{$1} = $opts->{stdin};
 			return ( '', 0, '' );
 		}
+		if ( $args[0] eq 'delete' ) {
+			return ( '', 1, 'permission denied' ) if $self->{delete_error};
+			delete $self->{store}{ $args[-1] };
+			return ( '', 0, '' );
+		}
 		return ( '', 1, 'unexpected query' );
 	}
 	sub get {
@@ -234,7 +239,7 @@ subtest 'default mode writes the shares to the deploying vault and reads them ba
 		{ map { ( "key$_" => $SHARES[ $_ - 1 ] ) } 1 .. 5 },
 		'key1..key5 sit under secrets_base at vault/seal/keys'
 	);
-	my @writes = grep { $_->{op} eq 'query' } @{ $p->{calls} };
+	my @writes = grep { $_->{op} eq 'query' && $_->{args}[0] eq 'set' } @{ $p->{calls} };
 	is( scalar @writes, 5, 'one write per share' );
 	is_deeply( [ map { $_->{args}[2] } @writes ], [ map {"key$_\@-"} 1 .. 5 ], 'each share goes to safe on stdin' );
 	ok( ( grep { $_->{op} eq 'get' && $_->{args}[0] eq 'secret/lab/openbao/vault/seal/keys' } @{ $p->{calls} } ), 'reads the shares back' );
@@ -272,6 +277,18 @@ subtest 'init refuses when the deploying vault rejects the probe write' => sub {
 	is( $r->{result}, 0, 'fails' );
 	ok( ( grep { $_->{op} eq 'set_path' && $_->{args}[0] =~ m{^secret/lab/openbao/vault/seal/} } @{ $r->{provider}{calls} } ),
 		'probes under vault/seal/ in the deploying vault' );
+};
+
+subtest 'init removes its probe write once the write has worked' => sub {
+	my $r = drive();
+	is( $r->{result}, 1, 'succeeds' );
+	ok( !exists $r->{provider}{store}{'secret/lab/openbao/vault/seal/init-preflight'}, 'leaves no probe behind' );
+	ok( ( grep { $_->{op} eq 'query' && join( ' ', @{ $_->{args} } ) eq 'delete -f -a -D secret/lab/openbao/vault/seal/init-preflight' } @{ $r->{provider}{calls} } ),
+		'destroys every version of the probe' );
+
+	$r = drive( provider => MockProvider->new( delete_error => 1 ) );
+	is( $r->{result}, 1, 'a probe it cannot remove does not stop init' );
+	ok( ( grep {/init-preflight/} @{ $r->{messages} } ), 'names the probe it left behind' );
 };
 
 subtest 'init refuses when a node already reports itself initialized' => sub {
@@ -320,6 +337,8 @@ subtest 'init refuses when the deploying vault already holds shares at the path'
 	is( scalar( init_calls($r) ), 0, 'never calls init' );
 	is( $r->{result}, 0, 'fails' );
 	is_deeply( $p->{store}{'secret/lab/openbao/vault/seal/keys'}, { key1 => 'OLDSHARE' }, 'leaves the old copy alone' );
+	ok( ( grep { index( $_, 'safe move -d secret/lab/openbao/vault/seal/keys secret/lab/openbao/vault/seal/keys-retired' ) >= 0 } @{ $r->{messages} } ),
+		'names the command that moves the old copy aside' );
 };
 
 subtest 'init refuses a malformed holder list before anything else' => sub {

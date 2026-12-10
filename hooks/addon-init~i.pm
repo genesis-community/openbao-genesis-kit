@@ -176,7 +176,8 @@ sub _deploying_vault_ready {
 	return $self->_refuse("could not check #C{$dest} in the deploying vault at #M{$url}.") if $@;
 	return $self->_refuse(
 		"the deploying vault at #M{$url} already holds #C{$dest}. Those may be the only shares of a cluster that "
-		. "still exists, so init will not replace them. If that cluster is gone for good, move the old copy aside first."
+		. "still exists, so init will not replace them. If that cluster is gone for good, move the old copy aside first "
+		. "with #G{safe move -d $dest $dest-retired}, keeping every version."
 	) if $exists;
 
 	my $probe = $self->env->secrets_base() . 'vault/seal/init-preflight';
@@ -186,6 +187,12 @@ sub _deploying_vault_ready {
 	};
 	return $self->_refuse("the deploying vault at #M{$url} did not accept a test write at #C{$probe}.")
 		unless $wrote;
+
+	# The probe holds no secret, but it has served its purpose, so every
+	# version of it goes. A failure here does not stop init.
+	my ( undef, $rm_rc ) = eval { $provider->query( { stderr => 0 }, 'delete', '-f', '-a', '-D', $probe ) };
+	info( "#Y{!} Could not remove the test write at #C{%s}. It holds no secret, and #G{safe rm -f -a -D %s} removes it.", $probe, $probe )
+		unless defined($rm_rc) && $rm_rc == 0;
 
 	return $provider;
 }
