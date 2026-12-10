@@ -370,9 +370,10 @@ sub seal_key_values {
 
 # seal_key_report - the usable keys of a seal keys secret, and the unusable {{{
 # Takes the secret as read.  Returns { keys => [...], bad => [...] }: keys
-# holds each well-formed key1..keyN value once, trimmed, in key order, and
-# bad names each key whose value is empty or not well-formed.  A key copied
-# twice counts once, because it unseals only once.  Never logs a value.
+# holds each key1..keyN value that is_share accepts once, trimmed, in key
+# order, and bad names each key whose value is empty or not a share.  A key
+# copied twice counts once, because it unseals only once.  Never logs a
+# value.
 sub seal_key_report {
 	my ($data) = @_;
 	my (@keys, @bad, %seen);
@@ -380,13 +381,29 @@ sub seal_key_report {
 	for my $name (sort { ($a =~ /(\d+)$/)[0] <=> ($b =~ /(\d+)$/)[0] } grep { /^key\d+$/ } keys %$data) {
 		my $value = $data->{$name};
 		$value =~ s/\A\s+|\s+\z//g if defined($value) && !ref($value);
-		unless (defined($value) && !ref($value) && $value =~ /\A[A-Za-z0-9+\/=]+\z/) {
+		unless (is_share($value)) {
 			push @bad, $name;
 			next;
 		}
 		push @keys, $value unless $seen{ _share_bytes($value) }++;
 	}
 	return { keys => \@keys, bad => \@bad };
+}
+# }}}
+
+# is_share - whether a value is an unseal share as OpenBao prints one {{{
+# OpenBao splits a 32-byte key into shares of 33 bytes, and an init that
+# asks for a single share gets the 32-byte key itself.  It prints each in
+# hex and in base64, and safe init stores the hex.  So a share is 66 or 64
+# hex digits, or 44 base64 characters that decode to 33 or 32 bytes, and a
+# stray word such as "true" under a key name is not one.
+sub is_share {
+	my ($value) = @_;
+	return 0 unless defined($value) && !ref($value);
+	return 1 if $value =~ /\A[0-9a-fA-F]{64}(?:[0-9a-fA-F]{2})?\z/;
+	return 0 unless $value =~ m{\A[A-Za-z0-9+/]{43}[A-Za-z0-9+/=]\z};
+	my $length = length(decode_base64($value));
+	return ($length == 33 || $length == 32) ? 1 : 0;
 }
 # }}}
 
@@ -402,13 +419,12 @@ sub share_digests {
 # _share_bytes - the bytes a share encodes {{{
 # OpenBao prints each share both in hex and in base64, and either can be
 # stored, so the two copies are compared by the bytes they encode.  A
-# value of hex digits with an even length is hex, and anything else is
-# base64.
+# share of 64 or 66 hex digits is hex, and a share of 44 characters is
+# base64, which is_share has already checked.
 sub _share_bytes {
 	my ($value) = @_;
-	return pack('H*', $value) if $value =~ /\A(?:[0-9a-fA-F]{2})+\z/;
-	require MIME::Base64;
-	return MIME::Base64::decode_base64($value);
+	return pack('H*', $value) if $value =~ /\A[0-9a-fA-F]{64}(?:[0-9a-fA-F]{2})?\z/;
+	return decode_base64($value);
 }
 # }}}
 
@@ -422,7 +438,7 @@ sub unmatched_keys {
 	return grep {
 		my $value = $data->{$_};
 		$value =~ s/\A\s+|\s+\z//g if defined($value) && !ref($value);
-		defined($value) && !ref($value) && $value =~ /\A[A-Za-z0-9+\/=]+\z/ && !$digests->{ sha256_hex(_share_bytes($value)) };
+		is_share($value) && !$digests->{ sha256_hex(_share_bytes($value)) };
 	} sort { ($a =~ /(\d+)$/)[0] <=> ($b =~ /(\d+)$/)[0] } grep { /^key\d+$/ } keys %$data;
 }
 # }}}

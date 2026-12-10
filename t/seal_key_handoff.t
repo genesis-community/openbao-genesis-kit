@@ -28,6 +28,13 @@ require "$FindBin::Bin/../hooks/addon-init~i.pm";
 
 my $tmp = tempdir( CLEANUP => 1 );
 
+# share - a well-formed share, made from a label so tests can tell shares
+# apart. OpenBao splits a 32-byte key into 33-byte shares, and safe init
+# stores each in hex, so a share here is 66 hex digits. share_b64 is the
+# same share in base64, as OpenBao also prints it.
+sub share { unpack( 'H*', Digest::SHA::sha256( $_[0] ) ) . '01' }
+sub share_b64 { require MIME::Base64; MIME::Base64::encode_base64( pack( 'H*', share( $_[0] ) ), '' ) }
+
 # No test reaches a real node or real DNS. Pre-deploy's own curl calls find
 # nothing unless a test answers them, and the only names that resolve are
 # the ones in %DNS.
@@ -283,13 +290,13 @@ subtest 'pre-deploy uses the deploying vault backup when the cluster has no targ
 	local $ENV{GENESIS_PREDEPLOY_DATAFILE} = $file;
 	local *Service::Vault::find_by_target = sub { return () };
 
-	my $service = MockService->new( data => { key2 => 'BACKUPTWO', key1 => 'BACKUPONE', root_token => 'NOTAKEY' } );
+	my $service = MockService->new( data => { key2 => share('BACKUPTWO'), key1 => share('BACKUPONE'), root_token => 'NOTAKEY' } );
 	my $env     = MockPreEnv->new( store => MockStore->new( service => $service ) );
 	my $self    = bless { env => $env }, 'Genesis::Hook::PreDeploy::Openbao';
 
 	$self->perform;
 
-	is( read_file($file), "BACKUPONE\nBACKUPTWO", 'writes the backup keys in key-number order' );
+	is( read_file($file), join( "\n", share('BACKUPONE'), share('BACKUPTWO') ), 'writes the backup keys in key-number order' );
 	is_deeply( $service->{reads}, ['/secret/lab/openbao/vault/seal/keys'], 'reads the backup under secrets_base' );
 };
 
@@ -301,7 +308,7 @@ subtest 'pre-deploy never reads the cluster copy, even when it answers' => sub {
 		sub new { bless { url => 'https://10.0.20.5' }, shift }
 		sub url { $_[0]->{url} }
 		sub has { push @{ $_[0]{touched} }, $_[1]; 1 }
-		sub get { push @{ $_[0]{touched} }, $_[1]; return { key1 => 'CLUSTERONE', key2 => 'CLUSTERTWO' } }
+		sub get { push @{ $_[0]{touched} }, $_[1]; return { key1 => share('CLUSTERONE'), key2 => share('CLUSTERTWO') } }
 	}
 
 	my $file = "$tmp/predeploy-cluster";
@@ -309,14 +316,14 @@ subtest 'pre-deploy never reads the cluster copy, even when it answers' => sub {
 	my $cluster = MockCluster->new;
 	local *Service::Vault::find_by_target = sub { return ($cluster) };
 
-	my $service = MockService->new( data => { key1 => 'BACKUPONE' } );
+	my $service = MockService->new( data => { key1 => share('BACKUPONE') } );
 	my $env     = MockPreEnv->new( store => MockStore->new( service => $service ) );
 	my $self    = bless { env => $env }, 'Genesis::Hook::PreDeploy::Openbao';
 
 	$self->perform;
 
 	ok( !$cluster->{touched}, 'never asks the cluster for anything' );
-	is( read_file($file), "BACKUPONE", 'writes the deploying-vault backup' );
+	is( read_file($file), share('BACKUPONE'), 'writes the deploying-vault backup' );
 	is_deeply( $service->{reads}, ['/secret/lab/openbao/vault/seal/keys'], 'reads only the backup under secrets_base' );
 };
 
@@ -334,13 +341,13 @@ subtest 'pre-deploy falls back when the cluster target exists but cannot answer'
 	local $ENV{GENESIS_PREDEPLOY_DATAFILE} = $file;
 	local *Service::Vault::find_by_target = sub { return ( SealedCluster->new ) };
 
-	my $service = MockService->new( data => { key1 => 'BACKUPONE', key2 => 'BACKUPTWO' } );
+	my $service = MockService->new( data => { key1 => share('BACKUPONE'), key2 => share('BACKUPTWO') } );
 	my $env     = MockPreEnv->new( store => MockStore->new( service => $service ) );
 	my $self    = bless { env => $env }, 'Genesis::Hook::PreDeploy::Openbao';
 
 	$self->perform;
 
-	is( read_file($file), "BACKUPONE\nBACKUPTWO", 'writes the backup keys' );
+	is( read_file($file), join( "\n", share('BACKUPONE'), share('BACKUPTWO') ), 'writes the backup keys' );
 };
 
 subtest 'pre-deploy writes nothing and still succeeds when no source has keys' => sub {
@@ -375,7 +382,7 @@ sub predeploy_against {
 	local $ENV{GENESIS_PREDEPLOY_DATAFILE} = $file;
 	my @targets = map { MockService->new( url => $_ ) } @{ $o{targets} // [] };
 	local *Service::Vault::find_by_target = sub { return @targets };
-	my $service = MockService->new( url => $o{url}, data => { key1 => 'INCLUSTERONE', key2 => 'INCLUSTERTWO' } );
+	my $service = MockService->new( url => $o{url}, data => { key1 => share('INCLUSTERONE'), key2 => share('INCLUSTERTWO') } );
 	my $env     = MockPreEnv->new( store => MockStore->new( service => $service ), domain => $o{domain} );
 	my $self    = bless { env => $env }, 'Genesis::Hook::PreDeploy::Openbao';
 	my $rc      = $self->perform;
@@ -399,12 +406,12 @@ for my $case (
 
 subtest 'pre-deploy still reads a deploying vault at another address' => sub {
 	my $r = predeploy_against( label => 'other', url => 'https://10.0.20.50', targets => ['https://10.0.20.5'], domain => 'openbao.lab.example' );
-	is( read_file( $r->{file} ), "INCLUSTERONE\nINCLUSTERTWO", 'writes the backup keys' );
+	is( read_file( $r->{file} ), join( "\n", share('INCLUSTERONE'), share('INCLUSTERTWO') ), 'writes the backup keys' );
 };
 
 subtest 'pre-deploy reads the deploying vault even when the env-name target points at it' => sub {
 	my $r = predeploy_against( label => 'env-target', url => 'https://10.0.20.50', targets => ['https://10.0.20.50'] );
-	is( read_file( $r->{file} ), "INCLUSTERONE\nINCLUSTERTWO", 'a stale env-name target does not hide the backup' );
+	is( read_file( $r->{file} ), join( "\n", share('INCLUSTERONE'), share('INCLUSTERTWO') ), 'a stale env-name target does not hide the backup' );
 };
 
 subtest 'pre-deploy reads nothing from a load balancer in front of this cluster' => sub {
@@ -477,7 +484,7 @@ my $FRESH  = '{"initialized":false,"sealed":true,"standby":true}';
 
 # The safe target named after the environment, pointed at a node of this
 # cluster, and holding the copy that kit 1.2 and earlier kept there.
-my $IN_CLUSTER = { url => 'https://10.0.20.5', data => { key1 => 'INCLUSTERONE', key2 => 'INCLUSTERTWO', key3 => 'INCLUSTERTHREE' } };
+my $IN_CLUSTER = { url => 'https://10.0.20.5', data => { key1 => share('INCLUSTERONE'), key2 => share('INCLUSTERTWO'), key3 => share('INCLUSTERTHREE') } };
 
 subtest 'pre-deploy refuses an initialized cluster with no outside copy' => sub {
 	my $r = predeploy_cluster( label => 'refuse', health => { '10.0.20.5' => $OPEN }, target => $IN_CLUSTER );
@@ -491,7 +498,7 @@ subtest 'pre-deploy refuses an initialized cluster with no outside copy' => sub 
 		. q{safe -T mgmt-vault set secret/lab/openbao/vault/seal/keys "$k@-"; done};
 	ok( index( $r->{text}, $copy ) >= 0, 'names the exact safe command that copies the in-cluster shares out' ) or diag $r->{text};
 	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes/, 'names the override' );
-	unlike( $r->{text}, qr/INCLUSTER/, 'never prints a share' );
+	ok( !( grep { index( $r->{text}, $_ ) >= 0 } map { share($_) } qw/INCLUSTERONE INCLUSTERTWO INCLUSTERTHREE/ ), 'never prints a share' );
 };
 
 subtest 'pre-deploy tells a sealed cluster to unseal before the copy' => sub {
@@ -505,7 +512,7 @@ subtest 'pre-deploy tells a sealed cluster to unseal before the copy' => sub {
 subtest 'pre-deploy gives no copy command when the safe target is another vault' => sub {
 	my $other = '{"initialized":true,"sealed":false,"standby":false,"cluster_id":"cluster-b"}';
 	my $r = predeploy_cluster( label => 'target-elsewhere', health => { '10.0.20.5' => $OPEN, '10.0.20.50' => $other },
-		target => { url => 'https://10.0.20.50', data => { key1 => 'OTHERONE', key2 => 'OTHERTWO', key3 => 'OTHERTHREE' } } );
+		target => { url => 'https://10.0.20.50', data => { key1 => share('OTHERONE'), key2 => share('OTHERTWO'), key3 => share('OTHERTHREE') } } );
 	is( $r->{rc}, 0, 'refuses' );
 	unlike( $r->{text}, qr/get --keys/, 'gives no copy command that would copy another vault\'s keys' );
 	like( $r->{text}, qr/does not reach this cluster/, 'says the target is elsewhere' );
@@ -638,7 +645,7 @@ subtest 'pre-deploy deploys a cluster_id match when the override is set' => sub 
 my $DEPLOYED = { dns => 'openbao.bosh' };
 
 subtest 'pre-deploy refuses a deployed environment when no node answers' => sub {
-	my $r = predeploy_cluster( label => 'silent', exodus => $DEPLOYED, data => { key1 => 'A', key2 => 'B', key3 => 'C' } );
+	my $r = predeploy_cluster( label => 'silent', exodus => $DEPLOYED, data => { key1 => share('A'), key2 => share('B'), key3 => share('C') } );
 	is( $r->{rc}, 0, 'refuses, because silence after a deploy is no sign of a fresh cluster' );
 	ok( !-e $r->{file}, 'writes no key file' );
 	like( $r->{text}, qr/Refusing to deploy/, 'says it refuses' );
@@ -669,7 +676,7 @@ subtest 'pre-deploy deploys a deployed environment whose nodes all answer uninit
 
 subtest 'pre-deploy reads nothing through a load balancer to a cluster whose nodes are silent' => sub {
 	my %o = ( url => 'https://10.0.20.50', health => { '10.0.20.50' => $OPEN },
-		data => { key1 => 'INCLUSTER1', key2 => 'INCLUSTER2', key3 => 'INCLUSTER3' } );
+		data => { key1 => share('INCLUSTER1'), key2 => share('INCLUSTER2'), key3 => share('INCLUSTER3') } );
 	my $r = predeploy_cluster( label => 'lb-silent', %o );
 	ok( !$r->{reads}, 'never reads a vault that may be this cluster' );
 	ok( !-e $r->{file}, 'hands on no keys' );
@@ -682,7 +689,7 @@ subtest 'pre-deploy reads nothing through a load balancer to a cluster whose nod
 # --- pre-deploy: the outside copy must reach the cluster's threshold ------------
 
 subtest 'pre-deploy refuses an outside copy with fewer keys than the threshold' => sub {
-	my $r = predeploy_cluster( label => 'short', health => { '10.0.20.5' => $OPEN }, data => { key1 => 'ONLYONEKEY' } );
+	my $r = predeploy_cluster( label => 'short', health => { '10.0.20.5' => $OPEN }, data => { key1 => share('ONLYONEKEY') } );
 	is( $r->{rc}, 0, 'refuses, because one key cannot reach a threshold of 3' );
 	ok( !-e $r->{file}, 'writes no key file' );
 	like( $r->{text}, qr/needs 3 unseal keys/, 'names the threshold' );
@@ -692,25 +699,25 @@ subtest 'pre-deploy refuses an outside copy with fewer keys than the threshold' 
 
 subtest 'pre-deploy does not count an empty or malformed key' => sub {
 	my $r = predeploy_cluster( label => 'empty-key', health => { '10.0.20.5' => $OPEN },
-		data => { key1 => 'KEYONE', key2 => '', key3 => 'not a key!' } );
+		data => { key1 => share('KEYONE'), key2 => '', key3 => 'not a key!' } );
 	is( $r->{rc}, 0, 'refuses' );
 	like( $r->{text}, qr/key2, key3/, 'names the keys it could not use' );
 };
 
 subtest 'pre-deploy counts a key copied twice once' => sub {
 	my $r = predeploy_cluster( label => 'dup-key', health => { '10.0.20.5' => $OPEN },
-		data => { key1 => 'KEYONE', key2 => 'KEYONE', key3 => 'KEYTWO' } );
+		data => { key1 => share('KEYONE'), key2 => share('KEYONE'), key3 => share('KEYTWO') } );
 	is( $r->{rc}, 0, 'refuses, because two distinct keys cannot reach a threshold of 3' );
 	require MIME::Base64;
-	my $b64 = MIME::Base64::encode_base64( pack( 'H*', 'a1b2c3d4e5f60718' ), '' );
+	my $b64 = share_b64('KEYONE');
 	$r = predeploy_cluster( label => 'dup-encoded', health => { '10.0.20.5' => $OPEN },
-		data => { key1 => 'a1b2c3d4e5f60718', key2 => $b64, key3 => 'KEYTWO' } );
+		data => { key1 => share('KEYONE'), key2 => $b64, key3 => share('KEYTWO') } );
 	is( $r->{rc}, 0, 'refuses, because one share in hex and again in base64 is one key' );
 };
 
 subtest 'pre-deploy refuses when no node gives the threshold' => sub {
 	my $r = predeploy_cluster( label => 'no-threshold', threshold => 'none', health => { '10.0.20.5' => $OPEN },
-		data => { key1 => 'KEYONE', key2 => 'KEYTWO', key3 => 'KEYTHREE' } );
+		data => { key1 => share('KEYONE'), key2 => share('KEYTWO'), key3 => share('KEYTHREE') } );
 	is( $r->{rc}, 0, 'refuses' );
 	ok( !-e $r->{file}, 'writes no key file' );
 	like( $r->{text}, qr/threshold/, 'says it could not read the threshold' );
@@ -718,16 +725,49 @@ subtest 'pre-deploy refuses when no node gives the threshold' => sub {
 
 subtest 'pre-deploy hands on an outside copy that reaches the threshold' => sub {
 	my $r = predeploy_cluster( label => 'enough', threshold => 3, health => { '10.0.20.5' => $OPEN },
-		data => { key1 => 'KEYONE', key2 => ' KEYTWO ', key3 => '', key4 => 'KEYTHREE', key5 => 'KEYONE' } );
+		data => { key1 => share('KEYONE'), key2 => ' ' . share('KEYTWO') . ' ', key3 => '', key4 => share('KEYTHREE'), key5 => share('KEYONE') } );
 	is( $r->{rc}, 1, 'goes ahead' );
-	is( read_file( $r->{file} ), "KEYONE\nKEYTWO\nKEYTHREE", 'writes each usable key once, trimmed, in key order' );
+	is( read_file( $r->{file} ), join( "\n", share('KEYONE'), share('KEYTWO'), share('KEYTHREE') ), 'writes each usable key once, trimmed, in key order' );
 	like( $r->{text}, qr/key3/, 'still names the key it could not use' );
 };
 
 subtest 'pre-deploy deploys a short copy when the override is set' => sub {
 	local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
-	my $r = predeploy_cluster( label => 'short-override', health => { '10.0.20.5' => $OPEN }, data => { key1 => 'ONLYONEKEY' } );
+	my $r = predeploy_cluster( label => 'short-override', health => { '10.0.20.5' => $OPEN }, data => { key1 => share('ONLYONEKEY') } );
 	is( $r->{rc}, 1, 'goes ahead' );
+};
+
+subtest 'pre-deploy counts only values that are shares as OpenBao makes them' => sub {
+	my $r = predeploy_cluster( label => 'junk-key', health => { '10.0.20.5' => $OPEN },
+		data => { key1 => share('KEYONE'), key2 => share('KEYTWO'), key3 => 'true' } );
+	is( $r->{rc}, 0, 'refuses, because two shares and a stray word cannot reach a threshold of 3' );
+	ok( !-e $r->{file}, 'writes no key file' );
+	like( $r->{text}, qr/key3 at/, 'names the value it could not use' );
+	like( $r->{text}, qr/holds only 2 usable/, 'counts only the two shares' );
+};
+
+subtest 'seal_key_report takes shares of the lengths OpenBao makes, in hex or base64' => sub {
+	require MIME::Base64;
+	my $key32 = pack( 'H*', 'ab' x 32 );
+	my %data = (
+		key1  => share('ONE'),                                     # 33 bytes in hex
+		key2  => share_b64('TWO'),                                 # 33 bytes in base64
+		key3  => 'cd' x 32,                                        # a single-share key, 32 bytes in hex
+		key4  => MIME::Base64::encode_base64( $key32, '' ),        # the same in base64
+		key5  => 'x',
+		key6  => 'true',
+		key7  => share('SEVEN') . '0',                             # 67 hex digits
+		key8  => substr( share('EIGHT'), 0, 64 ) . 'zz',
+		key9  => MIME::Base64::encode_base64( 'sixteen byte key', '' ),
+		key10 => substr( share_b64('TEN'), 0, 43 ) . '!',
+		key11 => 'ab' x 34,                                        # 34 bytes in hex
+		key12 => MIME::Base64::encode_base64( 'c' x 34, '' ),      # 34 bytes in base64
+	);
+	my $r = Genesis::Hook::Openbao::SealCustody::seal_key_report( \%data );
+	is( scalar @{ $r->{keys} }, 4, 'keeps the four shares' );
+	is_deeply( $r->{bad}, [qw/key5 key6 key7 key8 key9 key10 key11 key12/], 'names every other value as unusable' );
+	is( scalar( Genesis::Hook::Openbao::SealCustody::unmatched_keys( \%data, {} ) ), 4,
+		'compares only the shares with another copy' );
 };
 
 # --- pre-deploy: a read that fails is not a copy that is missing -----------------
@@ -771,10 +811,10 @@ sub no_value_or_digest {
 	return 1;
 }
 
-my @IN = ( 'INCLUSTERONE', 'INCLUSTERTWO', 'INCLUSTERTHREE' );
+my @IN = ( share('INCLUSTERONE'), share('INCLUSTERTWO'), share('INCLUSTERTHREE') );
 
 subtest 'pre-deploy refuses an outside copy from an earlier cluster' => sub {
-	my @old = ( 'OLDKEYONE', 'OLDKEYTWO', 'OLDKEYTHREE' );
+	my @old = ( share('OLDKEYONE'), share('OLDKEYTWO'), share('OLDKEYTHREE') );
 	my $r = predeploy_cluster( label => 'stale', health => { '10.0.20.5' => $OPEN }, target => $IN_CLUSTER,
 		data => { key1 => $old[0], key2 => $old[1], key3 => $old[2] } );
 	is( $r->{rc}, 0, 'refuses' );
@@ -787,10 +827,10 @@ subtest 'pre-deploy refuses an outside copy from an earlier cluster' => sub {
 
 subtest 'pre-deploy refuses an outside copy with one key from elsewhere' => sub {
 	my $r = predeploy_cluster( label => 'part-stale', health => { '10.0.20.5' => $OPEN }, target => $IN_CLUSTER,
-		data => { key1 => $IN[0], key2 => $IN[1], key3 => 'OLDKEYTHREE' } );
+		data => { key1 => $IN[0], key2 => $IN[1], key3 => share('OLDKEYTHREE') } );
 	is( $r->{rc}, 0, 'refuses' );
 	like( $r->{text}, qr{and key3 in the copy at /?secret/lab/openbao/vault/seal/keys does not match}, 'names only the key that differs' );
-	ok( no_value_or_digest( $r->{text}, 'OLDKEYTHREE', @IN ), 'prints no value and no digest of one' );
+	ok( no_value_or_digest( $r->{text}, share('OLDKEYTHREE'), @IN ), 'prints no value and no digest of one' );
 };
 
 subtest 'pre-deploy hands on an outside copy that matches the cluster copy' => sub {
@@ -802,7 +842,7 @@ subtest 'pre-deploy hands on an outside copy that matches the cluster copy' => s
 };
 
 subtest 'pre-deploy matches a share stored in hex against the same share in base64' => sub {
-	my @hex = ( 'a1b2c3d4e5f60718', '0102030405060708', 'f0e1d2c3b4a59687' );
+	my @hex = map { share($_) } qw/HEXONE HEXTWO HEXTHREE/;
 	require MIME::Base64;
 	my @b64 = map { my $b = MIME::Base64::encode_base64( pack( 'H*', $_ ), '' ); $b } @hex;
 	my $r = predeploy_cluster( label => 'hex-b64', health => { '10.0.20.5' => $OPEN },
@@ -814,13 +854,13 @@ subtest 'pre-deploy matches a share stored in hex against the same share in base
 
 subtest 'pre-deploy hands on the outside copy when the cluster holds none' => sub {
 	my $r = predeploy_cluster( label => 'no-inside', health => { '10.0.20.5' => $OPEN }, target => { url => 'https://10.0.20.5', data => {} },
-		data => { key1 => 'KEYONE', key2 => 'KEYTWO', key3 => 'KEYTHREE' } );
+		data => { key1 => share('KEYONE'), key2 => share('KEYTWO'), key3 => share('KEYTHREE') } );
 	is( $r->{rc}, 1, 'goes ahead, as for a cluster this kit initialized' );
 };
 
 subtest 'pre-deploy says when it could not compare with the cluster copy' => sub {
 	my $r = predeploy_cluster( label => 'no-compare', health => { '10.0.20.5' => $OPEN }, target => { %$IN_CLUSTER, deny => 1 },
-		data => { key1 => 'KEYONE', key2 => 'KEYTWO', key3 => 'KEYTHREE' } );
+		data => { key1 => share('KEYONE'), key2 => share('KEYTWO'), key3 => share('KEYTHREE') } );
 	is( $r->{rc}, 1, 'goes ahead, because the copy reaches the threshold' );
 	like( $r->{text}, qr/could not compare/, 'says the comparison did not happen' );
 };
