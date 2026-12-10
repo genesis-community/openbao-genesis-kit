@@ -53,7 +53,20 @@ sub perform {
 
 	my $keys = $self->_resolve_seal_keys($nodes);
 
-	my @results = map { $self->_unseal_node($_, $keys) } @$nodes;
+	# A follower of a new cluster is not initialized until the leader is
+	# unsealed and its retry_join reaches it, and it takes no key until
+	# then. Nodes that are ready go first, and the rest wait to join.
+	my (@results, @joining);
+	for my $node (@$nodes) {
+		if ($self->_not_joined($node->{ip})) {
+			push @joining, $node;
+			next;
+		}
+		push @results, $self->_unseal_node($node, $keys);
+	}
+	push @results, $self->_unseal_joining(\@joining, $keys, scalar(grep { $_->{unsealed} } @results))
+		if @joining;
+	@results = sort { $a->{index} <=> $b->{index} } @results;
 
 	my @sealed = grep { !$_->{unsealed} } @results;
 
@@ -148,6 +161,60 @@ sub _unseal_node {
 
 	info("  #R{x} node $index ($short): failed to unseal");
 	return { index => $index, ip => $ip, short_ip => $short, unsealed => 0, message => 'failed to unseal' };
+}
+# }}}
+
+# _not_joined - whether a sealed node has yet to join the cluster {{{
+# A Raft follower answers seal-status with initialized false until it has
+# joined. A node that does not say, or cannot be reached, is not held back.
+sub _not_joined {
+	my ($self, $ip) = @_;
+	my $status = $self->_seal_status($ip);
+	return 0 unless ref($status) eq 'HASH' && $status->{sealed};
+	return exists($status->{initialized}) && !$status->{initialized} ? 1 : 0;
+}
+# }}}
+
+# _unseal_joining - unseal each follower once it joins the cluster {{{
+# Takes the nodes that had not joined, the keys, and how many nodes are
+# unsealed. A follower can join only an unsealed node, so with none open
+# the addon does not wait. Otherwise it polls every 3 seconds, for up to
+# OPENBAO_JOIN_WAIT seconds (default 90) across all of them, and unseals
+# each node as soon as it reports initialized. Returns a summary for each.
+sub _unseal_joining {
+	my ($self, $nodes, $keys, $open) = @_;
+	my $result = sub {
+		my ($node, $message) = @_;
+		my $short = _short_ip($node->{ip});
+		info("  #R{x} node $node->{index} ($short): $message");
+		return { index => $node->{index}, ip => $node->{ip}, short_ip => $short, unsealed => 0, message => $message };
+	};
+	return map { $result->($_, 'not initialized, and no node is unsealed for it to join') } @$nodes
+		unless $open;
+
+	my $limit    = $ENV{OPENBAO_JOIN_WAIT} // 90;
+	my $interval = 3;
+	my $waited   = 0;
+	info("  waiting up to $limit seconds for " . scalar(@$nodes) . " node(s) to join the cluster...");
+
+	my @pending = @$nodes;
+	my @done;
+	while (1) {
+		my @still;
+		for my $node (@pending) {
+			if ($self->_not_joined($node->{ip})) {
+				push @still, $node;
+				next;
+			}
+			push @done, $self->_unseal_node($node, $keys);
+		}
+		@pending = @still;
+		last if !@pending || $waited >= $limit;
+		my $step = $limit - $waited < $interval ? $limit - $waited : $interval;
+		$self->_pause($step);
+		$waited += $step;
+	}
+	return (@done, map { $result->($_, "has not joined the cluster after $limit seconds") } @pending);
 }
 # }}}
 

@@ -143,7 +143,8 @@ sub install_run {
 # reaches the threshold of a node that joined late answers sealed with the
 # progress back at 0, as a Raft join does, and the node unseals after it
 # has answered finish_polls more seal-status calls.  A key submitted after
-# that starts a new round.  Returns the cluster state and the run() calls.
+# that starts a new round, and one submitted before the node joined is
+# counted in early.  Returns the cluster state and the run() calls.
 sub raft_cluster {
 	my (%nodes) = @_;
 	for my $n ( values %nodes ) {
@@ -175,7 +176,10 @@ sub raft_cluster {
 		if ( $cmd =~ m{https://([\d.]+)/v1/sys/unseal} ) {
 			my $n = $nodes{$1} or return ( '', 7 );
 			$n->{submitted}++;
-			return ( '{"errors":["Vault is not initialized"]}', 0 ) unless $n->{joined};
+			unless ( $n->{joined} ) {
+				$n->{early}++;
+				return ( '{"errors":["Vault is not initialized"]}', 0 );
+			}
 			$n->{progress}++;
 			if ( $n->{progress} >= $n->{t} ) {
 				$n->{progress} = 0;
@@ -590,6 +594,79 @@ subtest 'perform unseals every sealed node and leaves unsealed nodes alone' => s
 			}
 		}
 	}
+};
+
+# drive_join - run perform() over a Raft cluster listed in BOSH order
+sub drive_join {
+	my (%o) = @_;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	my @order = @{ $o{order} };
+	local *Genesis::Hook::Addon::Openbao::Unseal::read_json_from = sub {
+		return ( { Tables => [ { Rows => [ map { { ips => $_ } } @order ] } ] }, 0 );
+	};
+	my @said;
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
+	my $asked = 0;
+	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub { $asked++; "TYPEDKEY$asked" };
+	my $slept = stub_pause();
+	my ( $nodes, $calls ) = raft_cluster( %{ $o{nodes} } );
+	my $self = build_self( vault => MockVault->new( data => {} ), ( $o{keys} ? ( seal_keys => $o{keys} ) : () ) );
+	$self->{allow_prompts} = $o{prompts} ? 1 : 0;
+	my $result = $self->perform;
+	return { result => $result, nodes => $nodes, calls => $calls, said => \@said, asked => $asked, slept => $$slept };
+}
+
+my %FRESH = (
+	'10.0.20.5' => { joined => 0, join_polls => 2, finish_polls => 2 },
+	'10.0.24.5' => { leader => 1 },
+	'10.0.28.5' => { joined => 0, join_polls => 1, finish_polls => 1 },
+);
+
+subtest 'perform unseals the leader first and each follower once it joins' => sub {
+	local $ENV{OPENBAO_JOIN_WAIT}   = 90;
+	local $ENV{OPENBAO_UNSEAL_WAIT} = 30;
+	my $r = drive_join( order => [ '10.0.20.5', '10.0.24.5', '10.0.28.5' ], nodes => { map { ( $_ => {%{ $FRESH{$_} }} ) } keys %FRESH },
+		keys => [ 'HANDEDONE', 'HANDEDTWO', 'HANDEDTHREE' ] );
+	is( $r->{result}, 1, 'reports every node unsealed in one run' );
+	is( scalar( grep { $_->{sealed} } values %{ $r->{nodes} } ), 0, 'leaves no node sealed' );
+	is( scalar( grep { $_->{early} } values %{ $r->{nodes} } ), 0, 'submits no key to a node before it joins' );
+	ok( $r->{slept} <= 90 + 2 * 30, 'waits within its bounds' );
+	my ($from) = grep { $r->{said}[$_] =~ /Unseal summary/ } 0 .. $#{ $r->{said} };
+	my @order = map { /node (\d+) / ? $1 : () } @{ $r->{said} }[ $from + 1 .. $#{ $r->{said} } ];
+	is_deeply( [ @order[ 0 .. 2 ] ], [ 0, 1, 2 ], 'summarizes the nodes in BOSH order' );
+};
+
+subtest 'perform prompts for a follower only once it joins' => sub {
+	local $ENV{OPENBAO_JOIN_WAIT}   = 90;
+	local $ENV{OPENBAO_UNSEAL_WAIT} = 30;
+	my $r = drive_join( order => [ '10.0.20.5', '10.0.24.5', '10.0.28.5' ], nodes => { map { ( $_ => {%{ $FRESH{$_} }} ) } keys %FRESH },
+		prompts => 1 );
+	is( $r->{result}, 1, 'reports every node unsealed in one run' );
+	is( scalar( grep { $_->{early} } values %{ $r->{nodes} } ), 0, 'submits no typed key to a node before it joins' );
+	is( $r->{asked}, 9, 'asks for exactly the threshold of keys on each node' );
+};
+
+subtest 'perform does not wait for followers when no node is unsealed' => sub {
+	local $ENV{OPENBAO_JOIN_WAIT} = 90;
+	my $r = drive_join( order => [ '10.0.20.5', '10.0.24.5' ],
+		nodes => { '10.0.20.5' => { joined => 0 }, '10.0.24.5' => { joined => 0 } }, keys => ['HANDEDONE'] );
+	is( $r->{result}, 0, 'reports failure' );
+	is( $r->{slept}, 0, 'never waits' );
+	is( scalar( grep { $_->{submitted} } values %{ $r->{nodes} } ), 0, 'submits no key' );
+	ok( ( grep {/not initialized/} @{ $r->{said} } ), 'says the nodes are not initialized' );
+};
+
+subtest 'perform gives up on a follower that never joins' => sub {
+	local $ENV{OPENBAO_JOIN_WAIT} = 9;
+	my $r = drive_join( order => [ '10.0.24.5', '10.0.28.5' ],
+		nodes => { '10.0.24.5' => { leader => 1 }, '10.0.28.5' => { joined => 0, join_polls => 1000 } },
+		keys  => [ 'HANDEDONE', 'HANDEDTWO', 'HANDEDTHREE' ] );
+	is( $r->{result}, 0, 'reports failure' );
+	is( $r->{nodes}{'10.0.24.5'}{sealed}, 0, 'still unseals the leader' );
+	is( $r->{nodes}{'10.0.28.5'}{submitted}, 0, 'submits no key to the follower' );
+	is( $r->{slept}, 9, 'waits no longer than OPENBAO_JOIN_WAIT' );
+	ok( ( grep {/has not joined/} @{ $r->{said} } ), 'says the follower has not joined' );
 };
 
 subtest 'perform falls back to the single-target path when BOSH discovery fails' => sub {
