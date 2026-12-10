@@ -1,8 +1,11 @@
 #!/usr/bin/env perl
-# The hooks hand secrets to run() with redact_output and output => 'conceal',
-# and they leave the unseal of a self-hosted vault to Genesis core, so they
-# need Genesis 3.2.0. kit.yml and every hook's own check must say so, and
-# say the same thing, so no hook runs on a Genesis that would trace a share.
+# The hooks need the Genesis 3.2 line, where run() honors redact_output
+# and redact_stderr, so kit.yml and every hook's own check ask for 3.2.0,
+# and say the same thing. That floor does not prove the two later commits
+# the kit also relies on, 314a44d0 (output => 'conceal') and 3881533f
+# (Genesis core unseals every node after a deploy), because no tagged
+# release carries both yet. MANUAL.md states that requirement, and the
+# floor moves to the first release that carries them.
 
 use v5.20;
 use warnings;

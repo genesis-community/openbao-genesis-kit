@@ -17,10 +17,13 @@ use POSIX qw(strftime);
 
 require(dirname(__FILE__) . '/_seal_custody.pm');
 
-# Options for every run() that can carry a share or the root token: stderr
-# is kept apart, and the output stays out of the trace and out of any error
-# message Genesis builds from it.
-my %SECRET_RUN = ( stderr => 0, redact => 1, redact_output => 1, output => 'conceal' );
+# Options for every run() that can carry a share or the root token. Stderr
+# is kept apart, and both output streams stay out of the trace and out of
+# any error message Genesis builds from them. Every Genesis 3.2 build
+# honors redact_output and redact_stderr. Only a build with commit
+# 314a44d0 honors output => 'conceal', and no tagged release carries it
+# yet, so the redact options are what keep a share out of the trace.
+my %SECRET_RUN = ( stderr => 0, redact => 1, redact_output => 1, redact_stderr => 1, output => 'conceal' );
 
 sub init {
 	my $class = shift;

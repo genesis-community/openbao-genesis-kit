@@ -221,6 +221,7 @@ subtest 'default mode runs safe init with --no-persist and --json' => sub {
 	is( scalar @init, 1, 'one init call' );
 	is_deeply( $init[0]{args}, [ 'safe', '-T', 'lab-openbao', 'init', '--no-persist', '--json' ], 'asks safe not to persist and to answer in JSON' );
 	ok( $init[0]{opts}{redact_output}, 'keeps the init output out of the trace' );
+	ok( $init[0]{opts}{redact_stderr}, 'keeps its stderr out of the trace on every Genesis build' );
 	is( $r->{result}, 1, 'reports success' );
 };
 
@@ -453,6 +454,7 @@ subtest 'holder mode asks sys/init for PGP-encrypted shares, with the body in a 
 	is_deeply( $body->{pgp_keys}, [ map {"UFVCTElDS0VZ${_}AA=="} 1 .. 3 ], 'the holder keys in holder order' );
 	ok( !( grep { /secret_shares|pgp_keys/ } @{ $put[0]{args} } ), 'the body never goes in argv' );
 	ok( $put[0]{opts}{redact_output}, 'keeps the response out of the trace' );
+	ok( $put[0]{opts}{redact_stderr}, 'keeps curl\'s stderr out of the trace on every Genesis build' );
 	is( $r->{result}, 1, 'reports success once the ciphertexts are stored' );
 };
 
