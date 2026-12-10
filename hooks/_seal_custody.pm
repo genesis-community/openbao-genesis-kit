@@ -214,10 +214,12 @@ sub _lookup_name {
 #   vault_nodes  further URLs the deploying vault answers on (Strongbox)
 #   health       sub taking a base URL and returning its sys/health answer
 #
-# Both sides are resolved to canonical addresses, the way Genesis core
-# decides that a deployment runs its own secrets vault.  The cluster's side
-# is its node addresses and params.openbao_domain, which defaults to
-# openbao.bosh as meta.domain does.  When the addresses do not meet and a
+# Both sides are resolved to canonical addresses.  The cluster's side is
+# its node addresses and params.openbao_domain, which defaults to
+# openbao.bosh as meta.domain does.  That is wider than Genesis core's own
+# test, which compares only static IPs (see genesis_unseals_after_deploy),
+# so a match here makes a read or a write safer by skipping it, and never
+# lets a deploy go ahead on its own.  When the addresses do not meet and a
 # health sub is given, the deploying vault's cluster_id is compared with each
 # node's, which catches a load balancer or VIP in front of this cluster.
 # The env-name safe target is not used, because it can point anywhere.

@@ -3,9 +3,11 @@
 #
 # The kit never reads a share from, or writes one to, the OpenBAO the share
 # unseals, so it has to know whether the deploying vault is this cluster.
-# It decides that the way Genesis core does, by resolving both sides to
-# canonical IP addresses, and it adds the default openbao.bosh domain and
-# the cluster_id that sys/health reports.  It answers 1 (this cluster),
+# It resolves both sides to canonical IP addresses, and it also counts the
+# default openbao.bosh domain and the cluster_id that sys/health reports,
+# which makes it wider than Genesis core's static-IP test.  Only that
+# narrower test, genesis_unseals_after_deploy, lets pre-deploy hand the
+# unseal to Genesis core.  It answers 1 (this cluster),
 # 0 (somewhere else), or undef when it cannot tell, and each caller then
 # takes its own safe side.
 #

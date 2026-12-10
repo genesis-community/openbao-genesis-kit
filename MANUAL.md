@@ -17,6 +17,8 @@ workflows (init, seal, unseal, target, auth) work unchanged.
 
 This kit requires Genesis 3.2.0 or higher. It is currently at version 1.1.0.
 
+Two later Genesis commits matter to this kit, and no tagged Genesis release carries both of them yet, so the 3.2.0 check cannot prove they are there. The first is 3881533f, which makes Genesis unseal every node of a self-hosted vault cluster after a deploy, before it writes exodus data. When this OpenBAO is the vault Genesis deploys it from, pre-deploy leaves the unseal to Genesis, so the bastion should run a Genesis build that carries this commit. The second is 314a44d0, which lets `run()` keep a command's output out of the trace. The kit asks for that, but it also sets `redact_output` and `redact_stderr`, which every 3.2 build honors, so no share reaches the trace on a build without it. The version check moves to the first release that carries both commits.
+
 ## Features
 
 The following features are supported by this kit:
@@ -160,7 +162,7 @@ params:
 
 - `seal` - Seals the OpenBAO cluster.
 
-- `unseal` - Unseals every node of the OpenBAO cluster. It uses the shares a deploy hands over, then the copy in the deploying vault, and otherwise prompts for them, which is where holders enter their decrypted shares. After a holder-mode init, the first unseal also creates the `secret` KV v2 mount. It does that only when the `safe` target named after the environment reports the same `cluster_id` as a node, so the mount never lands in another vault, and it then records the job as done at `<secrets_base>vault/seal/secret-mount` in the deploying vault. The unseal that runs without BOSH does the same.
+- `unseal` - Unseals every node of the OpenBAO cluster. It uses the shares a deploy hands over, then the copy in the deploying vault, and otherwise prompts for them, which is where holders enter their decrypted shares. After a holder-mode init, the first unseal also creates the `secret` KV v2 mount. It does that only when the `safe` target named after the environment reports the same `cluster_id` as a node, so the mount never lands in another vault, and it then records the job as done at `<secrets_base>vault/seal/secret-mount` in the deploying vault. The record names the cluster's `cluster_id`, so a cluster that is torn down and initialized again gets its mount again. The unseal that runs without BOSH does the same.
 
 ## Unseal Key Custody
 
@@ -168,9 +170,25 @@ The kit never keeps an unseal share inside the OpenBAO that the share unseals. A
 
 ### Default mode
 
-Without `seal_holders`, `genesis <env> do init` runs `safe init`, which unseals the cluster and creates the `secret` mount. The kit then writes the shares as `key1` through `keyN` to the deploying vault at `<secrets_base>vault/seal/keys`, reads them back, and compares digests. The deploying vault is the one Genesis deploys this environment from. Before it starts, init checks that the deploying vault is not this OpenBAO with the address and `cluster_id` test described below, and it refuses when that test cannot tell. It also needs every node to answer that it is not initialized, so a node that is down stops init instead of leaving room for a second cluster beside it. If the write or the check fails, init prints the shares once as the only copy and exits non-zero, so we store them outside the cluster straight away. When the deploying vault already holds shares at that path, init refuses, because they may be the only shares of a cluster that still exists. If that cluster is gone for good, we move the old copy aside with `safe move -d <secrets_base>vault/seal/keys <secrets_base>vault/seal/keys-retired`, which keeps every version, and run init again. Holder mode works the same way with `vault/seal/handoff`. The root token stays in the `safe` target named after the environment, and init never prints it in this mode.
+Without `seal_holders`, `genesis <env> do init` runs `safe init`, which unseals the cluster and creates the `secret` mount. The kit then writes the shares as `key1` through `keyN` to the deploying vault at `<secrets_base>vault/seal/keys`, reads them back, and compares digests. The deploying vault is the one Genesis deploys this environment from. Before it starts, init checks that the deploying vault is not this OpenBAO, and it refuses when it cannot tell. At that point no node is initialized, so no node reports a `cluster_id`, and the proof rests on two checks. The deploying vault's addresses must not meet this cluster's node addresses or `openbao_domain`, and the deploying vault must already be initialized and unsealed, which a node of a cluster that init has not run on can never be. It also needs every node to answer that it is not initialized, so a node that is down stops init instead of leaving room for a second cluster beside it. If the write or the check fails, init prints the shares once as the only copy and exits non-zero, so we store them outside the cluster straight away. When the deploying vault already holds shares at that path, init refuses, because they may be the only shares of a cluster that still exists. If that cluster is gone for good, we move the old copy aside with `safe move -d <secrets_base>vault/seal/keys <secrets_base>vault/seal/keys-retired`, which keeps every version, and run init again. Holder mode works the same way with `vault/seal/handoff`. The root token stays in the `safe` target named after the environment, and init never prints it in this mode.
 
-Later deploys read that copy before BOSH runs, and post-deploy uses it to unseal every node. The pre-deploy hook and the unseal addon read it only when the deploying vault is somewhere other than this OpenBAO. They decide that the way Genesis does, by resolving names to addresses. The deploying vault counts as this cluster when one of its addresses belongs to a node or to `openbao_domain`, which defaults to `openbao.bosh`, or when its `sys/health` reports the same `cluster_id` as a node. In that case they read nothing and fall back to a prompt. They also read nothing when they cannot tell, which happens when the deploying vault's name does not resolve or no node address is known. The `safe` target named after the environment plays no part, because it can point anywhere.
+Later deploys read that copy before BOSH runs, and post-deploy uses it to unseal every node. The pre-deploy hook and the unseal addon read it only when the deploying vault is somewhere other than this OpenBAO, which they decide by resolving names to addresses. The deploying vault counts as this cluster when one of its addresses belongs to a node or to `openbao_domain`, which defaults to `openbao.bosh`, or when its `sys/health` reports the same `cluster_id` as a node. In that case they read nothing. They also read nothing when they cannot tell, which happens when the deploying vault's name does not resolve, no node address is known, or the deploying vault reports a `cluster_id` while a node that could share it is silent. The `safe` target named after the environment plays no part in that decision, because it can point anywhere.
+
+That test is wider than the one Genesis uses, so a match makes the hooks skip a read, but it never lets a deploy go ahead. Pre-deploy hands the unseal of a self-hosted cluster to Genesis only when Genesis will do it, which means that one of the cluster's static IPs is an address of the deploying vault and `genesis.unseal_vault_after_deploy` is not false. Otherwise pre-deploy goes ahead without a usable copy outside the cluster only for a cluster that is not initialized yet. It refuses the deploy in these cases:
+
+- The cluster is initialized, and the deploying vault is this cluster, but Genesis will not unseal it.
+
+- The cluster may be initialized, but pre-deploy cannot tell, because no node answers or some nodes are silent, and the environment has deployed before.
+
+- The copy at `<secrets_base>vault/seal/keys` holds fewer distinct, well-formed keys than the threshold that the cluster's `sys/seal-status` reports, or no node reports a threshold.
+
+- A key in that copy is not among the shares the cluster still holds at `secret/vault/seal/keys`. The hook reads that in-cluster copy only through the `safe` target named after the environment, and only after the target reports the same `cluster_id` as a node. It compares digests in memory, names only the keys that differ, and never prints a value or a digest.
+
+- The deploying vault denied the read of the copy or of the handoff record, or the read did not finish. The message says which, and that a copy may still be there.
+
+- The deploying vault holds neither the copy nor a handoff record.
+
+Setting `OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes` overrides each of these refusals, and the keys then have to be entered by hand at every unseal.
 
 ### Holder mode
 
@@ -198,9 +216,16 @@ Environments that earlier kit versions initialized keep a plain copy at `secret/
 
 2. If this OpenBAO is the secrets vault Genesis deploys it from, the bastion runs a Genesis version that takes unseal shares from the operator. An older Genesis looks for the shares inside the vault before every deploy of it and stops when it finds none.
 
-3. Before we deploy this kit version, we check that the copy outside the cluster, in the vault that deployed this OpenBAO before it held its own secrets, matches the in-cluster copy. The comparison uses digests and never prints a value. When the outside copy is missing or differs, we stop and restore it first, while the in-cluster copy can still be read.
+3. Before we deploy this kit version, we check that the copy outside the cluster, at `<secrets_base>vault/seal/keys` in the deploying vault, matches the in-cluster copy. The comparison uses digests and prints only `matches` or `differs`, never a value or a digest. Here `<deploying>` is the `safe` target of the deploying vault, and `<env>` must already point at a node of this cluster:
 
-4. We deploy the environment with this kit version. It initializes nothing, the BOSH diff is empty, and the kit stops reading the in-cluster copy. If the outside copy was skipped, the pre-deploy hook refuses the deploy of an initialized cluster whose deploying vault holds neither `<secrets_base>vault/seal/keys` nor a handoff record, and it prints the `safe` command that copies the in-cluster shares out. Setting `OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes` overrides that refusal, and the keys then have to be entered by hand at every unseal.
+   ```bash
+   digests() { for k in $(safe -T "$1" get --keys "$2"); do safe -T "$1" get "$2:$k" | tr -d '\n' | shasum -a 256; done | sort; }
+   [ "$(digests <env> secret/vault/seal/keys)" = "$(digests <deploying> <secrets_base>vault/seal/keys)" ] && echo matches || echo differs
+   ```
+
+   A copy that stores a share in hex where the other stores it in base64 reads as `differs` here, although the pre-deploy hook compares the bytes and counts them as one. When the outside copy is missing or differs, we stop and restore it first, while the in-cluster copy can still be read. The pre-deploy hook makes the same comparison itself while it can read the in-cluster copy, and it refuses the deploy when a key differs.
+
+4. We deploy the environment with this kit version. It initializes nothing, the BOSH diff is empty, and the kit stops reading the in-cluster copy. If the outside copy was skipped, the pre-deploy hook refuses the deploy of an initialized cluster whose deploying vault holds neither `<secrets_base>vault/seal/keys` nor a handoff record. It prints the `safe` command that copies the in-cluster shares out only after the `safe` target named after the environment reports this cluster's `cluster_id` and the in-cluster copy is there. Otherwise it says to unseal the cluster first, to point the target at a node with `genesis <env> do target`, or, when the cluster holds no copy, to write the shares that init printed with `safe set`. The other refusals listed under [Default mode](#default-mode) also apply. Setting `OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes` overrides the refusal, and the keys then have to be entered by hand at every unseal.
 
 5. Each share is encrypted to a holder, and the handoff is recorded.
 
