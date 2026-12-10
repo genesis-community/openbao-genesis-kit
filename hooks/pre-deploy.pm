@@ -54,20 +54,30 @@ sub perform {
 	# answer may be an initialized one the bastion cannot reach, so the
 	# cluster counts as unknown, and every refusal below treats unknown as
 	# initialized.
-	my $silent = scalar(@ips) - scalar(@health);
-	my $state  = $initialized ? 'initialized'
+	# An exodus record that could not be read counts as a deploy behind
+	# this environment.
+	my $silent   = scalar(@ips) - scalar(@health);
+	my $deployed = ($initialized || (@ips && !$silent)) ? 1 : $self->_deployed_before;
+	my $state    = $initialized ? 'initialized'
 		: (@ips && !$silent) ? 'fresh'
-		: $self->_deployed_before ? 'unknown'
+		: (!defined($deployed) || $deployed) ? 'unknown'
 		: 'fresh';
+	my $exodus = (eval { $env->exodus_mount . $env->exodus_slug }) // 'this environment\'s exodus record';
+	my $before = defined($deployed)
+		? 'this environment has been deployed before'
+		: 'the kit could not read this environment\'s exodus record, so it counts the environment as deployed before';
 	my $unknown_why = !@ips
-		? 'this environment has been deployed before, and the kit found no node addresses in the '.
+		? "$before, and the kit found no node addresses in the ".
 		  'manifest, so it cannot tell whether the cluster is initialized'
 		: !@health
-		? 'this environment has been deployed before, and no node of this cluster answered sys/health, '.
+		? "$before, and no node of this cluster answered sys/health, ".
 		  'so the kit cannot tell whether the cluster is initialized'
-		: "this environment has been deployed before, and $silent node(s) of this cluster did not answer ".
+		: "$before, and $silent node(s) of this cluster did not answer ".
 		  'sys/health while none of the others is initialized, so the kit cannot tell whether the cluster is initialized';
 	my @unknown_advice = (
+		(defined($deployed) ? () : (
+		[ 'Deploy with a token that can read %s in the deploying vault, or check that the vault answers. '.
+		  'A record there means an earlier deploy finished.', $exodus ])),
 		[ 'Check that the bastion reaches every node with %s, and deploy again once each one answers.',
 		  'genesis ' . $env->name . ' do status' ],
 		[ 'If the cluster\'s VMs are gone and this deploy creates them anew, nothing is left to keep.' ],
@@ -419,14 +429,27 @@ sub _threshold {
 # }}}
 
 # _deployed_before - whether this environment has a deploy behind it {{{
-# Exodus data marks a deploy that finished. An env that cannot say, or a
-# read that fails, counts as deployed, which is the safe side for a gate.
+# Returns 1 when exodus data marks a deploy that finished, 0 when there is
+# no exodus data, and undef when the kit could not read it.
+#
+# Genesis 3.2.0's exodus_lookup checks has() first, and has() answers false
+# for a check that failed, so there a denied or unreachable vault reads as
+# no exodus data.  The strict exodus_lookup came with read_flattened_secret,
+# so where the environment's vault lacks that method, the kit checks the
+# record itself with SealCustody::secret_exists.
 sub _deployed_before {
 	my ($self) = @_;
-	my $env = $self->env;
-	return 1 unless $env->can('exodus_lookup');
+	my $env   = $self->env;
+	my $vault = $env->can('vault') ? eval { $env->vault } : undef;
+	if (ref($vault) && !$vault->can('read_flattened_secret')) {
+		my $path = eval { $env->exodus_mount . $env->exodus_slug };
+		return undef unless defined $path;
+		my ($exists) = Genesis::Hook::Openbao::SealCustody::secret_exists($vault, $path);
+		return $exists;
+	}
+	return undef unless $env->can('exodus_lookup');
 	my $exodus = eval { $env->exodus_lookup('.', {}) };
-	return 1 if $@;
+	return undef if $@;
 	return ref($exodus) eq 'HASH' ? (%$exodus ? 1 : 0) : (defined($exodus) && length($exodus) ? 1 : 0);
 }
 # }}}

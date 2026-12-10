@@ -438,6 +438,7 @@ subtest 'pre-deploy reads nothing from a load balancer in front of this cluster'
 #   handoff  whether it holds a handoff record
 #   service  a deploying vault to use in place of the MockService
 #   env      the class of the environment, default MockPreEnv
+#   exodus_vault  the vault a RealExodusEnv reads its exodus record from
 sub predeploy_cluster {
 	my (%o) = @_;
 	no strict 'refs';
@@ -474,6 +475,7 @@ sub predeploy_cluster {
 		domain => $o{domain},
 		exodus => $o{exodus},
 		exodus_dies => $o{exodus_dies},
+		exodus_vault => $o{exodus_vault},
 		( exists $o{unseal_after} ? ( unseal_after => $o{unseal_after} ) : () ),
 	);
 	my $self    = bless { env => $env }, 'Genesis::Hook::PreDeploy::Openbao';
@@ -890,6 +892,58 @@ for my $kind (@VAULT_KINDS) {
 		FakeSafe::stop();
 		is( $r->{rc}, 1, 'goes ahead with a copy that reaches the threshold' );
 		is( read_file( $r->{file} ), join( "\n", map { share($_) } qw/REALONE REALTWO REALTHREE/ ), 'hands on the keys' );
+	};
+}
+
+# --- pre-deploy: the exodus record, read by the real Genesis::Env ----------------
+
+# Genesis 3.2.0's exodus_lookup checks has() first, and has() answers false
+# for a check that failed, so a denied or unreachable vault reads as no
+# exodus record, which is a fresh environment. RealExodusEnv takes
+# exodus_lookup from the Genesis::Env of the library under test, and only
+# says where the record is and which vault holds it.
+package RealExodusEnv {
+	require Genesis::Env;
+	our @ISA = ('Genesis::Env');
+	no strict 'refs';
+	*{"RealExodusEnv::$_"} = \&{"MockPreEnv::$_"} for qw/new name notify secrets_base secrets_store lookup manifest_lookup/;
+	sub vault        { $_[0]->{exodus_vault} }
+	sub exodus_mount { '/secret/exodus/' }
+	sub exodus_slug  { 'lab-openbao/openbao' }
+}
+
+my $EXODUS = 'secret/exodus/lab-openbao/openbao';
+
+for my $kind (@VAULT_KINDS) {
+	my ( $what, $class ) = @$kind;
+	my $silent = sub {
+		my ( $label, $record ) = @_;
+		my $v = real_vault( $class, defined($record) ? ( $EXODUS => $record ) : () );
+		my $r = predeploy_cluster( label => "exodus-$label-$class", env => 'RealExodusEnv', exodus_vault => $v );
+		FakeSafe::stop();
+		return $r;
+	};
+
+	subtest "pre-deploy counts a denied read of the exodus record as deployed ($what)" => sub {
+		my $r = $silent->( 'denied', 'denied' );
+		is( $r->{rc}, 0, 'refuses, because no node answers and the environment may have been deployed' );
+		like( $r->{text}, qr/could not read this environment's exodus record/, 'says it could not read the exodus record' );
+		unlike( $r->{text}, qr/has been deployed before/, 'never says the environment was deployed' );
+		like( $r->{text}, qr{secret/exodus/lab-openbao/openbao}, 'names the record' );
+		unlike( $r->{text}, qr/403|Errors|permission/, 'never echoes what safe said' );
+	};
+
+	subtest "pre-deploy counts a failed read of the exodus record as deployed ($what)" => sub {
+		my $r = $silent->( 'failed', 'failed' );
+		is( $r->{rc}, 0, 'refuses' );
+		like( $r->{text}, qr/could not read this environment's exodus record/, 'says it could not read the exodus record' );
+	};
+
+	subtest "pre-deploy reads an exodus record that is there, and one that is not ($what)" => sub {
+		my $r = $silent->( 'present', { data => { dns => 'openbao.bosh' } } );
+		is( $r->{rc}, 0, 'refuses a deployed environment whose nodes are silent' );
+		like( $r->{text}, qr/has been deployed before/, 'says it was deployed before' );
+		is( $silent->( 'absent', undef )->{rc}, 1, 'goes ahead when there is no record, as on a first deploy' );
 	};
 }
 
