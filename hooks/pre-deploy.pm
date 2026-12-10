@@ -87,10 +87,12 @@ sub perform {
 
 	# Only Genesis core can unseal a cluster that is its own deploying vault,
 	# and it does that only by its own rule, so the kit defers to Genesis
-	# exactly when that rule holds. Any other proof that the deploying vault
-	# is this cluster leaves the restarted nodes with nobody to unseal them.
+	# exactly when that rule holds and the running Genesis unseals every
+	# node. Any other proof that the deploying vault is this cluster leaves
+	# the restarted nodes with nobody to unseal them.
 	if ($is_cluster) {
-		if ($self->_genesis_unseals($service)) {
+		my $genesis_unseals = $self->_genesis_unseals($service);
+		if ($genesis_unseals && _genesis_unseals_every_node()) {
 			info(
 				'[[  - >>the deploying vault is this OpenBAO at one of its static IPs, so Genesis core '.
 				'reads its unseal keys before the deploy and unseals it after; the kit reads nothing from it'
@@ -100,6 +102,14 @@ sub perform {
 		info('[[  - >>the deploying vault is this OpenBAO, so the kit reads no unseal keys from it');
 		return $self->done(1) if $state eq 'fresh';
 		return $self->_refuse($unknown_why, @unknown_advice) if $state eq 'unknown';
+
+		return $self->_refuse(
+			'this cluster is initialized, the deploying vault is this OpenBAO, and the running Genesis unseals '.
+			'its own secrets vault with one safe unseal, which may reach only one node, so the rest of the '.
+			'cluster may stay sealed after the deploy',
+			[ 'Upgrade Genesis on the bastion to a build that unseals every node of its secrets vault, which is '.
+			  'Genesis commit 3881533f or later, and deploy again.' ],
+		) if $genesis_unseals;
 
 		my $setting = eval { $env->lookup('genesis.unseal_vault_after_deploy', undef) };
 		my $url     = (eval { $service->url }) // 'the deploying vault';
@@ -462,6 +472,17 @@ sub _genesis_unseals {
 		nodes       => [ $self->_node_ips ],
 		vault_nodes => [ $service->can('nodes') ? eval { $service->nodes } : () ],
 	);
+}
+# }}}
+
+# _genesis_unseals_every_node - whether the running Genesis unseals every node {{{
+# Genesis 3.2.0 unseals its own secrets vault with one safe unseal, which
+# reaches only the node it targets unless safe finds Strongbox.  Genesis
+# commit 3881533f added Genesis::Env::_unseal_secrets_vault_cluster, which
+# unseals every node and waits for a leader, so that method is the test.
+sub _genesis_unseals_every_node {
+	return 0 unless eval { require Genesis::Env; 1 };
+	return Genesis::Env->can('_unseal_secrets_vault_cluster') ? 1 : 0;
 }
 # }}}
 

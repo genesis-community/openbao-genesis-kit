@@ -580,11 +580,64 @@ subtest 'pre-deploy refuses when it cannot tell where the deploying vault is' =>
 	like( $r->{text}, qr/cannot tell whether the deploying vault is this OpenBAO/, 'says why' );
 };
 
-subtest 'pre-deploy leaves a self-hosted cluster to Genesis' => sub {
+# Genesis core unseals every node of its own secrets vault after a deploy
+# only from commit 3881533f on, which added
+# Genesis::Env::_unseal_secrets_vault_cluster. Genesis 3.2.0 lacks it and
+# unseals one node, which leaves the rest of a restarted cluster sealed.
+# without_every_node runs a test with that method hidden, so a newer
+# library reaches the same path 3.2.0 does.
+require Genesis::Env;
+my $UNSEALS_EVERY_NODE = Genesis::Env->can('_unseal_secrets_vault_cluster') ? 1 : 0;
+sub without_every_node {
+	my ($code) = @_;
+	no warnings 'redefine', 'once';
+	local *Genesis::Env::_unseal_secrets_vault_cluster;
+	return $code->();
+}
+
+subtest 'pre-deploy leaves a self-hosted cluster to a Genesis that unseals every node' => sub {
+	plan skip_all => 'this Genesis library does not unseal every node' unless $UNSEALS_EVERY_NODE;
 	my $r = predeploy_cluster( label => 'self', url => 'https://10.0.20.5', health => { '10.0.20.5' => $OPEN } );
 	is( $r->{rc}, 1, 'goes ahead' );
 	ok( !$r->{reads}, 'reads nothing from this cluster' );
-	like( $r->{text}, qr/Genesis/, 'says Genesis unseals a vault that holds its own secrets' );
+	like( $r->{text}, qr/Genesis core reads its unseal keys/, 'says Genesis unseals a vault that holds its own secrets' );
+};
+
+subtest 'pre-deploy refuses a self-hosted cluster when Genesis unseals only one node' => sub {
+	my $r = without_every_node( sub { predeploy_cluster( label => 'self-one', url => 'https://10.0.20.5', health => { '10.0.20.5' => $OPEN } ) } );
+	is( $r->{rc}, 0, 'refuses, so the deploy stops before BOSH' );
+	ok( !$r->{reads}, 'reads nothing from this cluster' );
+	unlike( $r->{text}, qr/Genesis core reads its unseal keys/, 'never leaves the unseal to Genesis' );
+	like( $r->{text}, qr/may reach only one node/, 'says why' );
+	like( $r->{text}, qr/3881533f/, 'names the Genesis change that unseals every node' );
+	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes/, 'names the override' );
+};
+
+subtest 'pre-deploy refuses a self-hosted cluster on Genesis 3.2.0' => sub {
+	plan skip_all => 'this Genesis library unseals every node' if $UNSEALS_EVERY_NODE;
+	my $r = predeploy_cluster( label => 'self-320', url => 'https://10.0.20.5', health => { '10.0.20.5' => $OPEN } );
+	is( $r->{rc}, 0, 'refuses' );
+	like( $r->{text}, qr/may reach only one node/, 'says why' );
+};
+
+subtest 'pre-deploy deploys a self-hosted cluster when Genesis unseals only one node and the override is set' => sub {
+	local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
+	my $r = without_every_node( sub { predeploy_cluster( label => 'self-one-override', url => 'https://10.0.20.5', health => { '10.0.20.5' => $OPEN } ) } );
+	is( $r->{rc}, 1, 'goes ahead' );
+	like( $r->{text}, qr/unseal keys must be entered by hand/, 'says the keys are entered by hand' );
+};
+
+subtest 'pre-deploy deploys a fresh self-hosted cluster when Genesis unseals only one node' => sub {
+	my $r = without_every_node( sub { predeploy_cluster( label => 'self-one-fresh', url => 'https://10.0.20.5',
+		health => { '10.0.20.5' => $FRESH, '10.0.20.6' => $FRESH, '10.0.20.7' => $FRESH } ) } );
+	is( $r->{rc}, 1, 'goes ahead, because there are no shares to keep yet' );
+	ok( !$r->{reads}, 'reads nothing' );
+};
+
+subtest 'pre-deploy refuses a silent self-hosted cluster when Genesis unseals only one node' => sub {
+	my $r = without_every_node( sub { predeploy_cluster( label => 'self-one-silent', url => 'https://10.0.20.5', exodus => { dns => 'openbao.bosh' } ) } );
+	is( $r->{rc}, 0, 'refuses' );
+	like( $r->{text}, qr/no node of this cluster answered/, 'says why' );
 };
 
 # Genesis core unseals a vault after its deploy only when one of the kit's
