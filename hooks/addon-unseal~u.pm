@@ -11,6 +11,8 @@ use Genesis::UI qw/prompt_for_password/;
 
 use parent qw(Genesis::Hook::Addon);
 use JSON::PP;
+use File::Basename qw(dirname);
+require(dirname(__FILE__) . '/_seal_custody.pm');
 
 sub init {
 	my $class = shift;
@@ -25,9 +27,11 @@ sub cmd_details {
 	"Each Raft HA node keeps its own sealed barrier, so every node discovered\n".
 	"via BOSH is checked and unsealed independently.\n".
 	"Seal keys are taken, in order, from the caller (post-deploy hands over\n".
-	"the keys it read before the deploy), from OpenBAO itself, and from the\n".
-	"backup copy in the deploying vault. If none of those has them, you will\n".
-	"need to provide the unseal keys when prompted.\n";
+	"the keys it read before the deploy) and from the backup copy in the\n".
+	"deploying vault. The kit never reads a key from inside OpenBAO itself.\n".
+	"If neither source has them, you will need to provide the unseal keys\n".
+	"when prompted. With seal holders, each holder decrypts their own share\n".
+	"and enters it at the prompt.\n";
 }
 
 sub perform {
@@ -46,7 +50,7 @@ sub perform {
 	info("Found " . scalar(@$nodes) . " OpenBAO node(s) via BOSH.");
 	info("");
 
-	my $keys = $self->_resolve_seal_keys;
+	my $keys = $self->_resolve_seal_keys($nodes);
 
 	my @results = map { $self->_unseal_node($_, $keys) } @$nodes;
 
@@ -307,13 +311,12 @@ sub _ensure_secret_mount {
 
 # _resolve_seal_keys - pick the seal keys to unseal with {{{
 # Keys handed over by the caller come first, because they were read before
-# the deploy, while the cluster could still answer. OpenBAO's own copy only
-# answers once a leader exists, since standby nodes forward reads to the
-# active node, so it is useless while every node is sealed. The backup copy
-# in the deploying vault is the last automatic source. Returns an arrayref,
-# possibly empty, and never logs a value.
+# the deploy. The backup copy in the deploying vault comes next, unless that
+# vault is this OpenBAO, since the kit never reads a key from inside the
+# cluster it unseals. Takes the discovered nodes, when known, to tell.
+# Returns an arrayref, possibly empty, and never logs a value.
 sub _resolve_seal_keys {
-	my ($self) = @_;
+	my ($self, $nodes) = @_;
 
 	my $handed = $self->{seal_keys};
 	if (ref($handed) eq 'ARRAY' && @$handed) {
@@ -321,42 +324,42 @@ sub _resolve_seal_keys {
 		return $handed;
 	}
 
-	my $stored = $self->_load_stored_seal_keys;
-	return $stored if @$stored;
-
-	return $self->_load_backup_seal_keys;
+	return $self->_load_backup_seal_keys($nodes);
 }
 # }}}
 
 # _load_backup_seal_keys - read the init addon's backup copy of the keys {{{
-# The init addon backs the keys up to the deploying vault under this env's
-# secrets_base (see _backup_seal_keys_to_provider in addon-init~i.pm). That
-# copy lives outside this cluster, so it stays readable while every node is
-# sealed. Returns an arrayref of key values ordered key1..keyN, possibly
-# empty, and never logs a value.
+# The init addon writes the keys to the deploying vault under this env's
+# secrets_base. That copy lives outside this cluster, so it stays readable
+# while every node is sealed. Returns an arrayref of key values ordered
+# key1..keyN, possibly empty, and never logs a value.
 sub _load_backup_seal_keys {
-	my ($self) = @_;
+	my ($self, $nodes) = @_;
 
 	info("Checking the deploying vault for a backup copy of the seal keys...");
 
+	my $vault = eval { $self->vault };
+	my @ips = map { $_->{ip} } grep { ref($_) eq 'HASH' } @{ ref($nodes) eq 'ARRAY' ? $nodes : [] };
+	if ($vault && Genesis::Hook::Openbao::SealCustody::deploying_vault_is_cluster($self->env, scalar(eval { $vault->url }), @ips)) {
+		info("The deploying vault is this OpenBAO, and the kit never reads seal keys from the cluster they unseal");
+		return [];
+	}
+
 	my $path = eval { $self->env->secrets_base() . 'vault/seal/keys' };
-	my $data = $path ? eval { $self->vault->get($path) } : undef;
+	my $data = $vault && $path ? eval { $vault->get($path) } : undef;
 
 	unless (ref($data) eq 'HASH' && %$data) {
 		info("No backup seal keys found in the deploying vault");
 		return [];
 	}
 
-	my @names = sort { ($a =~ /(\d+)$/)[0] <=> ($b =~ /(\d+)$/)[0] }
-		grep { /^key\d+$/ } keys %$data;
-	my @keys = grep { defined($_) && /^[A-Za-z0-9+\/=]+\z/ } map { $data->{$_} } @names;
-
-	if (@keys) {
-		info("  #G{+} Found " . scalar(@keys) . " backup seal key(s) at #C{$path}");
+	my $keys = Genesis::Hook::Openbao::SealCustody::seal_key_values($data);
+	if (@$keys) {
+		info("  #G{+} Found " . scalar(@$keys) . " backup seal key(s) at #C{$path}");
 	} else {
 		info("No usable backup seal keys found at #C{$path}");
 	}
-	return \@keys;
+	return $keys;
 }
 # }}}
 
@@ -404,71 +407,6 @@ sub _node_health {
 	return undef unless $rc == 0 && $out;
 	my $health = eval { JSON::PP::decode_json($out) };
 	return ref($health) eq 'HASH' ? $health : undef;
-}
-# }}}
-
-# _load_stored_seal_keys - retrieve seal keys stored in OpenBAO, if any {{{
-# Reads via the env's existing safe target. Standby nodes forward reads to
-# the active node, so this only works once the cluster has a leader.
-# Returns an arrayref of key values (possibly empty) - never logs a value.
-sub _load_stored_seal_keys {
-	my ($self) = @_;
-	my $env = $self->env;
-
-	info("Checking for stored seal keys...");
-
-	my ($check_auth, $auth_rc) = run({ stderr => 0 },
-		'safe', '-T', $env->name, 'auth', 'status'
-	);
-
-	unless ($auth_rc == 0) {
-		info("Not authenticated with OpenBAO - its stored seal keys are out of reach");
-		return [];
-	}
-
-	my @keys;
-	my $errors = 0;
-
-	for (my $i = 1; $i <= 10; $i++) {
-		my $key_path = "secret/vault/seal/keys:key$i";
-
-		my (undef, $exists_rc) = run({ stderr => 0 },
-			'safe', '-T', $env->name, 'exists', $key_path
-		);
-		last if $exists_rc != 0;
-
-		my ($key_data, $read_rc) = run({ stderr => 0, redact_output => 1 },
-			'safe', '-T', $env->name, 'get', $key_path
-		);
-
-		if ($read_rc == 0 && $key_data) {
-			# `safe get path:key` prints the bare value. Older safe builds printed
-			# `key: value`, so accept both shapes before validating the key.
-			my $key_value = $key_data;
-			$key_value = $1 if $key_value =~ /^\s*key$i\s*:\s*(.+)$/m;
-			$key_value =~ s/^\s+|\s+$//g;
-
-			if ($key_value =~ /^[A-Za-z0-9+\/=]+\z/) {
-				push @keys, $key_value;
-				info("  #G{+} Found seal key $i");
-			} else {
-				info("  #Y{!} Invalid seal key $i format");
-				$errors++;
-			}
-		} else {
-			info("  #R{x} Failed to read seal key $i");
-			$errors++;
-		}
-	}
-
-	if (@keys) {
-		info("");
-		info("Found " . scalar(@keys) . " seal keys" . ($errors ? " with $errors errors" : ""));
-	} else {
-		info("No seal keys could be read from OpenBAO");
-	}
-
-	return \@keys;
 }
 # }}}
 

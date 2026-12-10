@@ -97,7 +97,38 @@ sub url_names_one_of {
 	my ($url, @hosts) = @_;
 	my $host = url_host($url);
 	return 0 unless defined $host;
-	return (grep { defined($_) && lc($_) eq $host } @hosts) ? 1 : 0;
+	my $bare = sub { lc($_[0]) =~ s{\A\[|\]\z}{}gr };
+	return (grep { defined($_) && $bare->($_) eq $bare->($host) } @hosts) ? 1 : 0;
+}
+# }}}
+
+# deploying_vault_is_cluster - true when the deploying vault is this OpenBAO {{{
+# Takes the env, the deploying vault's URL, and any addresses the caller
+# already knows for this cluster's nodes.  The env's safe target and
+# params.openbao_domain are added here.  A share read from a deploying vault
+# that is this cluster would be an in-cluster copy, which the kit never
+# reads.  Every lookup is guarded, so a missing piece only narrows the check.
+sub deploying_vault_is_cluster {
+	my ($env, $vault_url, @addresses) = @_;
+	return 0 unless defined url_host($vault_url);
+
+	my @hosts = grep { defined && !ref && length } @addresses;
+	if (Service::Vault->can('find_by_target')) {
+		push @hosts, map { url_host(eval { $_->url }) } eval { Service::Vault->find_by_target($env->name) };
+	}
+	push @hosts, scalar(eval { $env->lookup('params.openbao_domain', undef) });
+	return url_names_one_of($vault_url, grep { defined && !ref && length } @hosts);
+}
+# }}}
+
+# static_ips - the static IPs a manifest's instance groups claim {{{
+sub static_ips {
+	my ($instance_groups) = @_;
+	return () unless ref($instance_groups) eq 'ARRAY';
+	return map { @{ ref($_->{static_ips}) eq 'ARRAY' ? $_->{static_ips} : [] } }
+		grep { ref($_) eq 'HASH' }
+		map { @{ ref($_->{networks}) eq 'ARRAY' ? $_->{networks} : [] } }
+		grep { ref($_) eq 'HASH' } @$instance_groups;
 }
 # }}}
 

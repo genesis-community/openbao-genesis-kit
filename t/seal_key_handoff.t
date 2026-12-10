@@ -216,7 +216,8 @@ subtest 'auto-init reports a failed init without unsealing' => sub {
 # --- pre-deploy: falls back to the deploying vault backup ---------------------------
 
 package MockService {
-	sub new { my ( $c, %a ) = @_; bless {%a}, $c }
+	sub new { my ( $c, %a ) = @_; bless { url => 'https://10.99.0.10:8200', %a }, $c }
+	sub url { $_[0]->{url} }
 	sub get { my ( $self, $path ) = @_; push @{ $self->{reads} }, $path; return $self->{data} }
 }
 package MockStore  { sub new { my ( $c, %a ) = @_; bless {%a}, $c } sub service { $_[0]->{service} } }
@@ -226,6 +227,15 @@ package MockPreEnv {
 	sub notify        { }
 	sub secrets_base  { '/secret/lab/openbao/' }
 	sub secrets_store { $_[0]->{store} }
+	sub lookup {
+		my ( $self, $key, $default ) = @_;
+		return $key eq 'params.openbao_domain' && defined $self->{domain} ? $self->{domain} : $default;
+	}
+	sub manifest_lookup {
+		my ( $self, $key, $default ) = @_;
+		return $default unless $key eq 'instance_groups';
+		return [ { name => 'openbao', networks => [ { name => 'openbao', static_ips => [ '10.0.20.5', '10.0.20.6', '10.0.20.7' ] } ] } ];
+	}
 }
 
 package main;
@@ -248,23 +258,21 @@ subtest 'pre-deploy uses the deploying vault backup when the cluster has no targ
 	is_deeply( $service->{reads}, ['/secret/lab/openbao/vault/seal/keys'], 'reads the backup under secrets_base' );
 };
 
-subtest 'pre-deploy prefers the cluster copy when it answers' => sub {
+subtest 'pre-deploy never reads the cluster copy, even when it answers' => sub {
 	no strict 'refs';
 	no warnings 'redefine', 'once';
 
 	package MockCluster {
-		sub new { bless {}, shift }
-		sub has { $_[1] eq 'secret/vault/seal/keys' }
-		sub get {
-			my ( $self, $path ) = @_;
-			die "wrong path $path\n" unless $path eq 'secret/vault/seal/keys';
-			return { key1 => 'CLUSTERONE', key2 => 'CLUSTERTWO' };
-		}
+		sub new { bless { url => 'https://10.0.20.5' }, shift }
+		sub url { $_[0]->{url} }
+		sub has { push @{ $_[0]{touched} }, $_[1]; 1 }
+		sub get { push @{ $_[0]{touched} }, $_[1]; return { key1 => 'CLUSTERONE', key2 => 'CLUSTERTWO' } }
 	}
 
 	my $file = "$tmp/predeploy-cluster";
 	local $ENV{GENESIS_PREDEPLOY_DATAFILE} = $file;
-	local *Service::Vault::find_by_target = sub { return ( MockCluster->new ) };
+	my $cluster = MockCluster->new;
+	local *Service::Vault::find_by_target = sub { return ($cluster) };
 
 	my $service = MockService->new( data => { key1 => 'BACKUPONE' } );
 	my $env     = MockPreEnv->new( store => MockStore->new( service => $service ) );
@@ -272,8 +280,9 @@ subtest 'pre-deploy prefers the cluster copy when it answers' => sub {
 
 	$self->perform;
 
-	is( read_file($file), "CLUSTERONE\nCLUSTERTWO", 'writes the cluster keys from the exact primary path' );
-	ok( !$service->{reads}, 'never reads the backup copy' );
+	ok( !$cluster->{touched}, 'never asks the cluster for anything' );
+	is( read_file($file), "BACKUPONE", 'writes the deploying-vault backup' );
+	is_deeply( $service->{reads}, ['/secret/lab/openbao/vault/seal/keys'], 'reads only the backup under secrets_base' );
 };
 
 subtest 'pre-deploy falls back when the cluster target exists but cannot answer' => sub {
@@ -318,6 +327,43 @@ subtest 'pre-deploy writes nothing and still succeeds when no source has keys' =
 
 	is( $self->perform, 1, 'returns success so the deploy goes ahead' );
 	ok( !-e $file, 'writes no key file' );
+};
+
+# --- pre-deploy: reads nothing when the deploying vault is this OpenBAO -----------------
+
+sub predeploy_against {
+	my (%o) = @_;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	my $file = "$tmp/predeploy-self-$o{label}";
+	unlink $file;
+	local $ENV{GENESIS_PREDEPLOY_DATAFILE} = $file;
+	my @targets = map { MockService->new( url => $_ ) } @{ $o{targets} // [] };
+	local *Service::Vault::find_by_target = sub { return @targets };
+	my $service = MockService->new( url => $o{url}, data => { key1 => 'INCLUSTERONE', key2 => 'INCLUSTERTWO' } );
+	my $env     = MockPreEnv->new( store => MockStore->new( service => $service ), domain => $o{domain} );
+	my $self    = bless { env => $env }, 'Genesis::Hook::PreDeploy::Openbao';
+	my $rc      = $self->perform;
+	return { rc => $rc, file => $file, reads => $service->{reads} };
+}
+
+for my $case (
+	[ 'static-ip',   url => 'https://10.0.20.6:443' ],
+	[ 'target-url',  url => 'https://openbao.lab.example', targets => ['https://openbao.lab.example'] ],
+	[ 'domain',      url => 'https://OpenBao.Lab.Example/', domain => 'openbao.lab.example' ],
+) {
+	my ( $label, %o ) = @$case;
+	subtest "pre-deploy reads nothing when the deploying vault is this OpenBAO ($label)" => sub {
+		my $r = predeploy_against( label => $label, %o );
+		ok( !$r->{reads}, 'never reads the deploying vault, which is this cluster' );
+		ok( !-e $r->{file}, 'writes no key file' );
+		is( $r->{rc}, 1, 'returns success so the deploy goes ahead' );
+	};
+}
+
+subtest 'pre-deploy still reads a deploying vault at another address' => sub {
+	my $r = predeploy_against( label => 'other', url => 'https://10.0.20.50', targets => ['https://10.0.20.5'], domain => 'openbao.lab.example' );
+	is( read_file( $r->{file} ), "INCLUSTERONE\nINCLUSTERTWO", 'writes the backup keys' );
 };
 
 done_testing;

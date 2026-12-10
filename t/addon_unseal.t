@@ -46,6 +46,7 @@ sub secrets_base { '/secret/lab/openbao/' }
 
 package MockVault;
 sub new { my ($c, %a) = @_; bless {%a}, $c }
+sub url { $_[0]->{url} }
 sub get {
 	my ($self, $path) = @_;
 	push @{ $self->{reads} }, $path;
@@ -78,6 +79,8 @@ sub build_self {
 	no warnings 'redefine', 'once';
 	*Genesis::Hook::Addon::Openbao::Unseal::env   = sub { $_[0]->{env_obj} };
 	*Genesis::Hook::Addon::Openbao::Unseal::vault = sub { $_[0]->{vault_obj} };
+	# Keep the tests off the real ~/.saferc.
+	*Service::Vault::find_by_target = sub { return () };
 }
 
 # Installs a `run()` stub that records every call (opts + args separately, so
@@ -361,8 +364,8 @@ subtest 'perform unseals every sealed node and leaves unsealed nodes alone' => s
 		);
 	};
 
-	# Format must satisfy the addon's own key validation (base64/hex-like,
-	# no punctuation - see _load_stored_seal_keys), so use alphanumeric
+	# Format must satisfy the addon's own key validation (base64 characters
+	# only, see seal_key_values in _seal_custody.pm), so use alphanumeric
 	# placeholders here rather than the FAKE-UNSEAL-KEY-N style used
 	# elsewhere in this file.
 	my $secret_key_1 = 'FAKEUNSEALKEYVALUEONE';
@@ -375,16 +378,9 @@ subtest 'perform unseals every sealed node and leaves unsealed nodes alone' => s
 	my $calls = install_run( sub {
 		my ( $cmd, $opts, @args ) = @_;
 
-		return ( '', 0 ) if $cmd =~ /safe -T \S+ auth status/;
-
-		if ( $cmd =~ /safe -T \S+ exists secret\/vault\/seal\/keys:key(\d+)/ ) {
-			return ( '', $1 <= 3 ? 0 : 1 );
-		}
-		if ( $cmd =~ /safe -T \S+ get secret\/vault\/seal\/keys:key(\d+)/ ) {
-			my $n = $1;
-			return ( "key$n: " . $secret_keys[ $n - 1 ], 0 ) if $n <= 3;
-			return ( '', 1 );
-		}
+		# The cluster would answer with its own copy, and the addon must
+		# never ask for it.
+		return ( "key1: INCLUSTERKEY", 0 ) if $cmd =~ m{secret/vault/seal};
 
 		if ( $cmd =~ m{https://([\d.]+)/v1/sys/seal-status} ) {
 			my $ip = $1;
@@ -400,10 +396,13 @@ subtest 'perform unseals every sealed node and leaves unsealed nodes alone' => s
 		return ( '', 0 );
 	} );
 
-	my $self   = build_self();
+	my $vault  = MockVault->new( data => { key1 => $secret_key_1, key2 => $secret_key_2, key3 => $secret_key_3 } );
+	my $self   = build_self( vault => $vault );
 	my $result = $self->perform;
 
 	is( $result, 1, 'perform reports success once every node is unsealed' );
+	is_deeply( $vault->{reads}, ['/secret/lab/openbao/vault/seal/keys'], 'takes the keys from the deploying-vault backup' );
+	ok( !( grep { $_->{cmd} =~ m{secret/vault/seal} } @$calls ), 'never asks the cluster for its copy' );
 	is( $self->completed, 1, 'hook marks itself complete' );
 
 	is( $sealed{'10.0.24.5'}, 0, 'node 1 ends up unsealed' );
@@ -485,21 +484,6 @@ subtest '_unseal_single_target reports failure instead of prompting when prompti
 	$self->{allow_prompts} = 0;
 	is( $self->_unseal_single_target, 0, 'reports failure' );
 	ok( !( grep { $_->{opts}{interactive} } @$calls ), 'never runs anything interactively' );
-};
-
-subtest 'stored seal key reads are redacted from the trace' => sub {
-	my $calls = install_run( sub {
-		my ($cmd) = @_;
-		return ( '', 0 ) if $cmd =~ /auth status/;
-		return ( '', $cmd =~ /key1$/ ? 0 : 1 ) if $cmd =~ / exists /;
-		return ( 'STOREDKEYONE', 0 ) if $cmd =~ / get /;
-		return ( '', 1 );
-	} );
-
-	my $self = build_self();
-	is_deeply( $self->_load_stored_seal_keys, ['STOREDKEYONE'], 'reads the stored key' );
-	my @gets = grep { $_->{cmd} =~ / get / } @$calls;
-	ok( @gets && !( grep { !$_->{opts}{redact_output} } @gets ), 'every get asks run() to redact its output' );
 };
 
 # --- seal key resolution ----------------------------------------------------------
@@ -669,6 +653,27 @@ subtest 'unseal does not try to mount without a token' => sub {
 	my $r = drive_mount( handoff => 1, auth_rc => 1 );
 	ok( !( grep { $_->{cmd} =~ /vault secrets/ } @{ $r->{calls} } ), 'lists and creates nothing' );
 	is( $r->{result}, 1, 'still reports the unseal a success' );
+};
+
+# --- never the in-cluster copy ---------------------------------------------------------
+
+subtest '_resolve_seal_keys never asks the cluster for its own copy' => sub {
+	my $vault = MockVault->new( data => { key1 => 'BACKUPKEYONE' } );
+	my $self  = build_self( vault => $vault );
+	my $calls = install_run( sub { return ( 'INCLUSTERKEY', 0 ) } );
+
+	is_deeply( $self->_resolve_seal_keys, ['BACKUPKEYONE'], 'returns the backup keys' );
+	ok( !( grep { $_->{cmd} =~ m{secret/vault/seal} || $_->{cmd} =~ /^safe / } @$calls ), 'makes no safe call and names no in-cluster seal path' );
+	ok( !Genesis::Hook::Addon::Openbao::Unseal->can('_load_stored_seal_keys'), 'the in-cluster reader is gone' );
+};
+
+subtest '_resolve_seal_keys skips a deploying vault that is this cluster' => sub {
+	my $vault = MockVault->new( url => 'https://10.0.20.5:443', data => { key1 => 'INCLUSTERKEY' } );
+	my $self  = build_self( vault => $vault );
+	install_run( sub { return ( '', 1 ) } );
+
+	is_deeply( $self->_resolve_seal_keys( [ { index => 0, ip => '10.0.20.5' } ] ), [], 'returns nothing' );
+	ok( !$vault->{reads}, 'never reads it' );
 };
 
 done_testing;
