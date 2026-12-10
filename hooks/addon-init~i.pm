@@ -264,12 +264,25 @@ sub _init_holders {
 		pgp_keys         => [ map { $_->{pgp_public_key} } @$holders ],
 	} );
 
+	# The body holds only public keys, but a set of them can pass the size
+	# of a pipe buffer, and a stdin pipe that is written in full before
+	# curl starts then never drains. curl reads it from a file instead, in
+	# a directory only the operator can open, and the file goes when the
+	# request is done.
+	my ( $body_dir, $body_file ) = _private_file($body);
+	unless ($body_file) {
+		$self->_refuse("could not write the sys/init request to a private temporary file.");
+		return $self->done(0);
+	}
+
 	my $curl_opts = $ENV{CURLOPTS} // '';
 	my $timeout   = $ENV{TIMEOUT}  // 30;
 	my @curl = ( 'curl', '-sk' );
 	push @curl, split( ' ', $curl_opts ) if $curl_opts;
-	push @curl, ( '-m', $timeout, '-X', 'PUT', '--data-binary', '@-', "https://$ip/v1/sys/init" );
-	my ( $out, $rc ) = run( { %SECRET_RUN, stdin => $body }, @curl );
+	push @curl, ( '-m', $timeout, '-X', 'PUT', '--data-binary', "\@$body_file", "https://$ip/v1/sys/init" );
+	my ( $out, $rc ) = run( {%SECRET_RUN}, @curl );
+	unlink $body_file;
+	rmdir $body_dir;
 
 	my $result  = _json_object($out);
 	my $listed  = ref($result) eq 'HASH' && ref( $result->{keys_base64} ) eq 'ARRAY' ? $result->{keys_base64} : [];
@@ -359,6 +372,31 @@ sub _init_holders {
 		info( "#Y{!} The cluster is not fully unsealed. Finish with the holders through #G{genesis %s do unseal}.", $name );
 	}
 	return $self->done(1);
+}
+# }}}
+
+# _private_file - write text to a new 0600 file in a new 0700 directory {{{
+# Returns the directory and the file, or an empty list when either fails.
+sub _private_file {
+	my ($text) = @_;
+	require File::Temp;
+	require Fcntl;
+	my $dir = eval { File::Temp::tempdir( 'openbao-init-XXXXXXXX', TMPDIR => 1, CLEANUP => 0 ) } or return ();
+	chmod 0700, $dir;
+	my $file = "$dir/sys-init.json";
+	my $fh;
+	unless ( sysopen( $fh, $file, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_EXCL(), 0600 ) ) {
+		rmdir $dir;
+		return ();
+	}
+	my $ok = print {$fh} $text;
+	$ok = close($fh) && $ok;
+	unless ($ok) {
+		unlink $file;
+		rmdir $dir;
+		return ();
+	}
+	return ( $dir, $file );
 }
 # }}}
 

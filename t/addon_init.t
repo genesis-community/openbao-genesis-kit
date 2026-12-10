@@ -22,6 +22,7 @@ use warnings;
 use FindBin;
 use Test::More;
 use JSON::PP;
+use File::Basename ();
 
 require "$FindBin::Bin/../hooks/addon-init~i.pm";
 
@@ -134,6 +135,14 @@ sub drive {
 		return ( '', 0, '' ) if $cmd =~ /^safe target /;
 		return ( $init_out, $o{init_rc} // 0, '' ) if $cmd =~ /^safe -T \S+ init\b/;
 		if ( $cmd =~ m{-X PUT .*https://[\d.]+/v1/sys/init$} ) {
+			if ( $cmd =~ /--data-binary \@(\S+)/ && -f $1 ) {
+				my $file = $1;
+				open( my $fh, '<', $file ) or die "cannot read $file: $!";
+				$calls[-1]{body}     = do { local $/; <$fh> };
+				$calls[-1]{body_at}  = $file;
+				$calls[-1]{mode}     = ( stat $file )[2] & 07777;
+				$calls[-1]{dir_mode} = ( stat( File::Basename::dirname($file) ) )[2] & 07777;
+			}
 			my $answer = exists $o{sys_init_out}
 				? $o{sys_init_out}
 				: JSON::PP->new->encode( { keys => [@CIPHERS], keys_base64 => [@CIPHERS], root_token => $ROOT } );
@@ -384,12 +393,17 @@ sub holder_params {
 
 sub sys_init_calls { grep { $_->{cmd} =~ m{-X PUT .*sys/init$} } @{ $_[0]{calls} } }
 
-subtest 'holder mode asks sys/init for PGP-encrypted shares, with the body on stdin' => sub {
+subtest 'holder mode asks sys/init for PGP-encrypted shares, with the body in a private file' => sub {
 	my $r = drive( params => holder_params(), allow_prompts => 0 );
 	ok( !( grep { $_->{cmd} =~ /^safe -T \S+ init\b/ } @{ $r->{calls} } ), 'makes no safe init call' );
 	my @put = sys_init_calls($r);
 	is( scalar @put, 1, 'sends one sys/init request' );
-	my $body = JSON::PP::decode_json( $put[0]{opts}{stdin} );
+	ok( defined $put[0]{body}, 'curl reads the body from a file, so a large set of keys cannot fill a pipe' );
+	ok( !defined $put[0]{opts}{stdin}, 'sends nothing through a stdin pipe' );
+	is( sprintf( '%o', $put[0]{mode} // 0 ),     '600', 'only the operator can read the file' );
+	is( sprintf( '%o', $put[0]{dir_mode} // 0 ), '700', 'only the operator can open its directory' );
+	ok( !-e $put[0]{body_at}, 'the file is gone once init is done' );
+	my $body = JSON::PP::decode_json( $put[0]{body} // '{}' );
 	is( $body->{secret_shares},    3, 'one share per holder' );
 	is( $body->{secret_threshold}, 2, 'the threshold from params' );
 	is_deeply( $body->{pgp_keys}, [ map {"UFVCTElDS0VZ${_}AA=="} 1 .. 3 ], 'the holder keys in holder order' );
