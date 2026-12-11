@@ -474,12 +474,26 @@ sub _cluster_id {
 # vault is this OpenBAO, since the kit never takes a key from inside the
 # cluster it unseals. Takes the discovered nodes, when known, to tell.
 # Returns an arrayref, possibly empty, and never logs a value.
+#
+# It also leaves key_outcome behind, so that post-deploy can say why a
+# deploy that ends with every node sealed used no key. That is either
+# { source => 'handed' or 'backup', count => N, path => P for a backup },
+# or { none => why, ... } with one of these reasons and what it names:
+#   both_copies                 path, handoff, retire (the two commands)
+#   handoff_unchecked           path, handoff, failed ('denied' or 'failed')
+#   deploying_vault_is_cluster  the kit never reads the cluster it unseals
+#   cluster_unknown             it cannot tell, so it reads nothing
+#   unreadable                  path, failed
+#   absent                      path, where nothing is stored
+#   unusable                    path, which holds no usable key
+#   no_vault                    there is no deploying vault to read
 sub _resolve_seal_keys {
 	my ($self, $nodes) = @_;
 
 	my $handed = $self->{seal_keys};
 	if (ref($handed) eq 'ARRAY' && @$handed) {
 		info("Using " . scalar(@$handed) . " seal key(s) handed over by the deploy");
+		$self->{key_outcome} = { source => 'handed', count => scalar(@$handed) };
 		return $handed;
 	}
 
@@ -509,10 +523,12 @@ sub _load_backup_seal_keys {
 		);
 		unless (defined $is_cluster) {
 			info("The kit cannot tell whether the deploying vault is this OpenBAO, so it reads no seal keys from it");
+			$self->{key_outcome} = { none => 'cluster_unknown' };
 			return [];
 		}
 		if ($is_cluster) {
 			info("The deploying vault is this OpenBAO, and the kit never takes seal keys from the cluster they unseal");
+			$self->{key_outcome} = { none => 'deploying_vault_is_cluster' };
 			return [];
 		}
 	}
@@ -527,10 +543,12 @@ sub _load_backup_seal_keys {
 	if ($failed) {
 		info("Could not read the backup seal keys from the deploying vault: %s",
 			$failed eq 'denied' ? 'the vault denied the read' : 'the read did not finish');
+		$self->{key_outcome} = { none => 'unreadable', path => $path, failed => $failed };
 		return [];
 	}
 	unless (ref($data) eq 'HASH' && %$data) {
 		info("No backup seal keys found in the deploying vault");
+		$self->{key_outcome} = $vault && $path ? { none => 'absent', path => $path } : { none => 'no_vault' };
 		return [];
 	}
 
@@ -538,8 +556,10 @@ sub _load_backup_seal_keys {
 	return [] if @$keys && !$self->_plain_copy_is_alone($vault, $path);
 	if (@$keys) {
 		info("  #G{+} Found " . scalar(@$keys) . " backup seal key(s) at #C{$path}");
+		$self->{key_outcome} = { source => 'backup', count => scalar(@$keys), path => $path };
 	} else {
 		info("No usable backup seal keys found at #C{$path}");
+		$self->{key_outcome} = { none => 'unusable', path => $path };
 	}
 	return $keys;
 }
@@ -565,14 +585,15 @@ sub _plain_copy_is_alone {
 		info("#Y{!} Found backup seal keys at #C{%s}, but could not check for a handoff record at #C{%s}, because %s.",
 			$path, $handoff // 'vault/seal/handoff', $failed eq 'denied' ? 'the vault denied the read' : 'the check did not finish');
 		info("A record there would mean these keys belong to an earlier cluster, so the kit uses none of them.");
+		$self->{key_outcome} = { none => 'handoff_unchecked', path => $path, handoff => $handoff, failed => $failed };
 		return 0;
 	}
 	my $target = eval { $vault->name };
+	my @retire = map { Genesis::Hook::Openbao::SealCustody::retire_command($target, $_) } ($path, $handoff);
 	info("#Y{!} The deploying vault holds both backup seal keys at #C{%s} and a handoff record at #C{%s}. "
 		. "One of them belongs to an earlier cluster, and the kit cannot tell which, so it uses neither.", $path, $handoff);
-	info("Retire the earlier cluster's copy, keeping every version, with #G{%s} or #G{%s}.",
-		Genesis::Hook::Openbao::SealCustody::retire_command($target, $path),
-		Genesis::Hook::Openbao::SealCustody::retire_command($target, $handoff));
+	info("Retire the earlier cluster's copy, keeping every version, with #G{%s} or #G{%s}.", @retire);
+	$self->{key_outcome} = { none => 'both_copies', path => $path, handoff => $handoff, retire => \@retire };
 	return 0;
 }
 # }}}

@@ -853,6 +853,59 @@ for my $class (qw/Service::Vault UnsealOldVault/) {
 	};
 }
 
+# A deploy that ends with every node sealed says why the kit used no key,
+# so the addon records where its keys came from, or why it took none.
+sub key_outcome {
+	my (%o) = @_;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { };
+	my $self = build_self( %o, vault => exists $o{vault} ? $o{vault} : MockVault->new( name => 'mgmt-vault' ) );
+	$self->{vault_obj} = undef if exists( $o{vault} ) && !defined( $o{vault} );
+	install_run( $o{run} // sub { return ( '', 1 ) } );
+	my $keys = $self->_resolve_seal_keys( $o{nodes} // $NODES );
+	return ( $self->{key_outcome}, $keys );
+}
+
+subtest '_resolve_seal_keys records where its keys came from, or why it took none' => sub {
+	my $path    = '/secret/lab/openbao/vault/seal/keys';
+	my $handoff = '/secret/lab/openbao/vault/seal/handoff';
+	my $plain   = { key1 => 'BACKUPKEYONE', key2 => 'BACKUPKEYTWO' };
+
+	is_deeply( [ key_outcome( seal_keys => [ 'HANDEDKEYONE', 'HANDEDKEYTWO' ] ) ]->[0],
+		{ source => 'handed', count => 2 }, 'keys handed over by the deploy' );
+	is_deeply( [ key_outcome( vault => MockVault->new( data => $plain ) ) ]->[0],
+		{ source => 'backup', count => 2, path => $path }, 'keys from the backup copy' );
+
+	my ($both) = key_outcome( vault => MockVault->new( name => 'mgmt-vault', data => $plain, handoff => 1 ) );
+	is_deeply( $both, {
+		none    => 'both_copies',
+		path    => $path,
+		handoff => $handoff,
+		retire  => [
+			'safe -T mgmt-vault move -d secret/lab/openbao/vault/seal/keys secret/lab/openbao/vault/seal/keys-retired',
+			'safe -T mgmt-vault move -d secret/lab/openbao/vault/seal/handoff secret/lab/openbao/vault/seal/handoff-retired',
+		],
+	}, 'none, beside a handoff record, with both retire commands' );
+	is_deeply( [ key_outcome( vault => MockVault->new( data => $plain, deny_handoff => 1 ) ) ]->[0],
+		{ none => 'handoff_unchecked', path => $path, handoff => $handoff, failed => 'denied' },
+		'none, when the handoff check is denied' );
+
+	is_deeply( [ key_outcome( vault => MockVault->new( url => 'https://10.0.20.5:443', data => $plain ) ) ]->[0],
+		{ none => 'deploying_vault_is_cluster' }, 'none, from a deploying vault that is this cluster' );
+	is_deeply( [ key_outcome( vault => MockVault->new( url => 'https://vault.nowhere.invalid', data => $plain ) ) ]->[0],
+		{ none => 'cluster_unknown' }, 'none, when it cannot tell where the deploying vault is' );
+
+	is_deeply( [ key_outcome( vault => MockVault->new( fail => 1 ) ) ]->[0],
+		{ none => 'unreadable', path => $path, failed => 'failed' }, 'none, when the read does not finish' );
+	is_deeply( [ key_outcome( vault => MockVault->new( data => {} ) ) ]->[0],
+		{ none => 'absent', path => $path }, 'none, when nothing is stored' );
+	is_deeply( [ key_outcome( vault => MockVault->new( data => { root_token => 'NOTANUNSEALKEY' } ) ) ]->[0],
+		{ none => 'unusable', path => $path }, 'none, when the copy holds no key' );
+	is_deeply( [ key_outcome( vault => undef ) ]->[0],
+		{ none => 'no_vault' }, 'none, without a deploying vault' );
+};
+
 subtest '_resolve_seal_keys returns nothing when every source is empty' => sub {
 	my $self = build_self( vault => MockVault->new( fail => 1 ) );
 	install_run( sub { return ( '', 1 ) } );
