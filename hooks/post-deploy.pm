@@ -602,7 +602,8 @@ sub _auto_init_if_needed {
 #   - the deploying vault is this cluster, which Genesis core unseals in
 #     its own post-deploy step, before it runs this hook, on every build;
 #   - the operator set OPENBAO_DEPLOY_SEALED, for a site whose keys are
-#     unsealed by hand outside holder mode.
+#     unsealed by hand outside holder mode, or
+#     OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY, which says the same.
 #
 # A cluster whose init answer was lost never reaches this check, because
 # _auto_init_if_needed has already failed the deploy.
@@ -635,7 +636,7 @@ sub _check_sealed_end {
 	}
 
 	info("");
-	my $let_through = _sealed_end_allowed();
+	my $let_through = _sealed_end_override();
 	info("%s OpenBAO is deployed, but every node is sealed, so it cannot serve requests.",
 		$let_through ? '#Y{!}' : '#R{ERROR:}');
 	info("The kit %s.", _no_key_reason($outcome));
@@ -646,16 +647,24 @@ sub _check_sealed_end {
 		info("Unseal it with: #G{genesis %s do unseal}", $name);
 	}
 	if ($let_through) {
-		info("OPENBAO_DEPLOY_SEALED is set, so the deploy succeeds with the cluster sealed.");
+		info("%s is set, so the deploy succeeds with the cluster sealed.", $let_through);
 		return 1;
 	}
 	info("A site whose keys are unsealed by hand can let a deploy end sealed with #C{OPENBAO_DEPLOY_SEALED=yes}.");
 	return 0;
 }
 
-# _sealed_end_allowed - whether the operator lets a deploy end sealed {{{
-sub _sealed_end_allowed {
-	return (($ENV{OPENBAO_DEPLOY_SEALED} // '') =~ /\A(?:1|y|yes|true)\z/i) ? 1 : 0;
+# _sealed_end_override - the variable that lets a deploy end sealed {{{
+# OPENBAO_DEPLOY_SEALED allows only that. OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY
+# lifts pre-deploy's refusals, and every one of those leaves post-deploy
+# without a usable key, so it already means that the keys are entered by
+# hand, and it allows a sealed end too. Returns the name of the variable
+# that is set, or undef.
+sub _sealed_end_override {
+	for my $var (qw/OPENBAO_DEPLOY_SEALED OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY/) {
+		return $var if ($ENV{$var} // '') =~ /\A(?:1|y|yes|true)\z/i;
+	}
+	return undef;
 }
 # }}}
 

@@ -280,6 +280,21 @@ subtest 'OPENBAO_DEPLOY_SEALED lets a deploy end sealed, with a warning' => sub 
 	}
 };
 
+subtest 'OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY lets a deploy end sealed too, since it means keys by hand' => sub {
+	for my $vault ( [ 'both copies', $BOTH ], [ 'no keys', MockVault->new ] ) {
+		my ( $label, $v ) = @$vault;
+		local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
+		my $r = deploy( nodes => {%SEALED}, vault => $v );
+		ok( $r->{rc}, "succeeds ($label)" );
+		like( $r->{text}, qr/every node is sealed/, "still says every node is sealed ($label)" );
+		like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY is set, so the deploy succeeds/, "names the override that let it through ($label)" );
+		like( $r->{text}, qr/genesis lab-openbao do unseal/, "still names genesis <env> do unseal ($label)" );
+		unlike( $r->{text}, qr/ERROR/, "reports no error ($label)" );
+	}
+	local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'no';
+	ok( !deploy( nodes => {%SEALED}, vault => $BOTH )->{rc}, 'still fails when it is no' );
+};
+
 subtest 'OPENBAO_DEPLOY_SEALED leaves a lost init answer failing' => sub {
 	local $ENV{OPENBAO_DEPLOY_SEALED} = 'yes';
 	my %fresh = map { ( $_ => 'fresh' ) } keys %SEALED;
