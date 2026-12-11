@@ -221,6 +221,35 @@ subtest 'a deploy fails when a handoff record beside the plain copy leaves every
 	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
 };
 
+subtest 'a sealed end names the override for sites that unseal by hand' => sub {
+	my $r = deploy( nodes => {%SEALED}, vault => $BOTH );
+	like( $r->{text}, qr/OPENBAO_DEPLOY_SEALED=yes/, 'names the override' );
+};
+
+subtest 'OPENBAO_DEPLOY_SEALED lets a deploy end sealed, with a warning' => sub {
+	for my $value (qw/1 y yes true YES/) {
+		local $ENV{OPENBAO_DEPLOY_SEALED} = $value;
+		my $r = deploy( nodes => {%SEALED}, vault => $BOTH );
+		ok( $r->{rc}, "succeeds when it is $value" );
+		like( $r->{text}, qr/every node is sealed/, "still says every node is sealed when it is $value" );
+		like( $r->{text}, qr/OPENBAO_DEPLOY_SEALED is set/, "says the override let it through when it is $value" );
+		like( $r->{text}, qr/genesis lab-openbao do unseal/, "still names genesis <env> do unseal when it is $value" );
+		unlike( $r->{text}, qr/ERROR/, "reports no error when it is $value" );
+	}
+	for my $value ( '0', 'no', 'false', '' ) {
+		local $ENV{OPENBAO_DEPLOY_SEALED} = $value;
+		ok( !deploy( nodes => {%SEALED}, vault => $BOTH )->{rc}, "still fails when it is '$value'" );
+	}
+};
+
+subtest 'OPENBAO_DEPLOY_SEALED leaves a lost init answer failing' => sub {
+	local $ENV{OPENBAO_DEPLOY_SEALED} = 'yes';
+	my %fresh = map { ( $_ => 'fresh' ) } keys %SEALED;
+	my $r = deploy( nodes => \%fresh, target => 0, init => { rc => 0, initialized => 1, answer_lost => 1 },
+		after => { '10.0.20.5' => 'sealed' } );
+	ok( !$r->{rc}, 'fails, since nothing can ever unseal it' );
+};
+
 subtest 'a deploy fails when the handed keys open no node' => sub {
 	my $r = deploy( nodes => {%SEALED}, keys => \@OLD );
 	ok( !$r->{rc}, 'fails' );

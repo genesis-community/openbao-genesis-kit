@@ -591,7 +591,10 @@ sub _auto_init_if_needed {
 #   - no node is initialized, which _auto_init_if_needed has judged;
 #   - BOSH lists no nodes, or a node does not answer, so the kit cannot tell;
 #   - the deploying vault is this cluster, which Genesis core unseals in
-#     its own post-deploy step, before it runs this hook, on every build.
+#     its own post-deploy step, before it runs this hook, on every build;
+#   - the operator set OPENBAO_DEPLOY_SEALED, for a site whose keys are
+#     unsealed by hand outside holder mode. A cluster whose init answer was
+#     lost still fails, since nothing can ever unseal it.
 sub _check_sealed_end {
 	my ($self) = @_;
 	return 1 if $self->_holder_mode;
@@ -627,7 +630,9 @@ sub _check_sealed_end {
 		info("Recreate it on fresh disks, as init described above.");
 		return 0;
 	}
-	info("#R{ERROR:} OpenBAO is deployed, but every node is sealed, so it cannot serve requests.");
+	my $let_through = _sealed_end_allowed();
+	info("%s OpenBAO is deployed, but every node is sealed, so it cannot serve requests.",
+		$let_through ? '#Y{!}' : '#R{ERROR:}');
 	info("The kit %s.", _no_key_reason($outcome));
 	if (($outcome->{none} // '') eq 'both_copies') {
 		info("Retire the earlier cluster's copy, keeping every version, with #G{%s} or #G{%s}.", @{ $outcome->{retire} });
@@ -635,8 +640,19 @@ sub _check_sealed_end {
 	} else {
 		info("Unseal it with: #G{genesis %s do unseal}", $name);
 	}
+	if ($let_through) {
+		info("OPENBAO_DEPLOY_SEALED is set, so the deploy succeeds with the cluster sealed.");
+		return 1;
+	}
+	info("A site whose keys are unsealed by hand can let a deploy end sealed with #C{OPENBAO_DEPLOY_SEALED=yes}.");
 	return 0;
 }
+
+# _sealed_end_allowed - whether the operator lets a deploy end sealed {{{
+sub _sealed_end_allowed {
+	return (($ENV{OPENBAO_DEPLOY_SEALED} // '') =~ /\A(?:1|y|yes|true)\z/i) ? 1 : 0;
+}
+# }}}
 
 # _no_key_reason - why the unseal opened no node, from its key_outcome {{{
 # Completes "The kit ...". Names paths and counts, and never a key.
