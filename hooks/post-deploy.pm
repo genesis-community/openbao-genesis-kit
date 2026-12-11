@@ -693,6 +693,10 @@ sub _no_key_reason {
 		if $none eq 'unreadable';
 	return sprintf('used no unseal key, because the deploying vault holds none at %s', $path)
 		if $none eq 'absent';
+	return sprintf('used no unseal key, because the deploying vault holds no unseal keys at %s, only a handoff record at %s, '.
+		'which says the seal holders named there keep the shares, while params.seal_holders is not set for this environment',
+		$path, $outcome->{handoff})
+		if $none eq 'handoff_only';
 	return sprintf('used no unseal key, because the copy at %s holds no usable key', $path)
 		if $none eq 'unusable';
 	return 'used no unseal key, because it could not reach the deploying vault'

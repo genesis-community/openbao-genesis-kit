@@ -330,6 +330,17 @@ subtest 'a deploy fails when the deploying vault holds no keys' => sub {
 	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal' );
 };
 
+subtest 'outside holder mode, a lone handoff record names the holders and not an empty path' => sub {
+	my $r = deploy( nodes => {%SEALED}, vault => MockVault->new( handoff => 1 ) );
+	ok( !$r->{rc}, 'fails' );
+	like( $r->{text}, qr{used no unseal key, because the deploying vault holds no unseal keys at /secret/lab/openbao/vault/seal/keys, only a handoff record at /secret/lab/openbao/vault/seal/handoff},
+		'names the record' );
+	like( $r->{text}, qr/seal holders named there keep the shares, while params\.seal_holders is not set/, 'says the holders keep the shares' );
+	unlike( $r->{text}, qr/holds none at/, 'does not say only that the path is empty' );
+	unlike( $r->{text}, qr/safe -T mgmt-vault move/, 'names no retire command, since there is one copy' );
+	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal' );
+};
+
 subtest 'a deploy with good keys unseals every node and succeeds' => sub {
 	my $r = deploy( nodes => {%SEALED}, keys => \@GOOD );
 	ok( $r->{rc}, 'succeeds' );
@@ -461,6 +472,9 @@ subtest 'the sealed end says why for every key outcome, naming no key' => sub {
 		qr/could not read the unseal keys at \Q$keys\E, because the vault denied the read$/, 'read denied' );
 	like( $why->( { none => 'unreadable', path => $keys, failed => 'failed' } ), qr/because the read did not finish$/, 'read unfinished' );
 	like( $why->( { none => 'absent', path => $keys } ), qr/the deploying vault holds none at \Q$keys\E$/, 'absent' );
+	like( $why->( { none => 'handoff_only', path => $keys, handoff => $handoff } ),
+		qr/^used no unseal key, because the deploying vault holds no unseal keys at \Q$keys\E, only a handoff record at \Q$handoff\E, .*params\.seal_holders is not set/,
+		'handoff record alone' );
 	like( $why->( { none => 'unusable', path => $keys } ), qr/the copy at \Q$keys\E holds no usable key$/, 'unusable' );
 	like( $why->( { none => 'no_vault' } ), qr/could not reach the deploying vault$/, 'no deploying vault' );
 	like( $why->( {} ), qr/^used no unseal key, as described above$/, 'anything else' );

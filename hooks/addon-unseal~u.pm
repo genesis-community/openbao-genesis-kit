@@ -485,6 +485,8 @@ sub _cluster_id {
 #   cluster_unknown             it cannot tell, so it reads nothing
 #   unreadable                  path, failed
 #   absent                      path, where nothing is stored
+#   handoff_only                path, where nothing is stored, and handoff,
+#                               a record that says holders keep the shares
 #   unusable                    path, which holds no usable key
 #   no_vault                    there is no deploying vault to read
 sub _resolve_seal_keys {
@@ -549,6 +551,14 @@ sub _load_backup_seal_keys {
 	unless (ref($data) eq 'HASH' && %$data) {
 		info("No backup seal keys found in the deploying vault");
 		$self->{key_outcome} = $vault && $path ? { none => 'absent', path => $path } : { none => 'no_vault' };
+		# A handoff record in place of the copy says the seal holders keep
+		# the shares, which the reason for a sealed end should name.
+		my $handoff = $vault && $path ? eval { $self->env->secrets_base() . 'vault/seal/handoff' } : undef;
+		my ($record) = defined($handoff) ? Genesis::Hook::Openbao::SealCustody::secret_exists($vault, $handoff) : ();
+		if ($record) {
+			info("The handoff record at #C{%s} says the seal holders keep the shares", $handoff);
+			$self->{key_outcome} = { none => 'handoff_only', path => $path, handoff => $handoff };
+		}
 		return [];
 	}
 
