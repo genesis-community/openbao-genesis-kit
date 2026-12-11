@@ -242,6 +242,7 @@ sub deploy {
 }
 
 my %SEALED = ( '10.0.20.5' => 'sealed', '10.0.20.6' => 'sealed', '10.0.20.7' => 'sealed' );
+my %FRESH  = map { ( $_ => 'fresh' ) } keys %SEALED;
 my $BOTH   = MockVault->new( data => { map { ( "key$_" => $OLD[ $_ - 1 ] ) } 1 .. 3 }, handoff => 1 );
 
 subtest 'a deploy fails when a handoff record beside the plain copy leaves every node sealed' => sub {
@@ -309,6 +310,16 @@ subtest 'a deploy fails when the handed keys open no node' => sub {
 	like( $r->{text}, qr/3 unseal keys that pre-deploy handed over, and no node opened/, 'says the keys it used opened nothing' );
 	is( $r->{unseals}, 1, 'tries the unseal once' );
 	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal' );
+	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
+};
+
+subtest 'a deploy fails when the shares init made open no node, and says init made them' => sub {
+	my $r = deploy( nodes => {%FRESH}, target => 0, init => { rc => 1, initialized => 1, seal_keys => [@OLD] },
+		after => {%SEALED} );
+	ok( !$r->{rc}, 'fails' );
+	like( $r->{text}, qr/gave every node the 3 unseal keys that init made, and no node opened/, 'says init made the keys it used' );
+	unlike( $r->{text}, qr/pre-deploy handed over/, 'does not say pre-deploy handed them over' );
+	is( $r->{unseals}, 1, 'tries the unseal once' );
 	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
 };
 
@@ -401,7 +412,6 @@ subtest 'an init whose answer was lost fails the deploy without pointing at unse
 
 # A lost init answer is known the moment init returns, so no later probe
 # of the nodes, and no override, can change the verdict.
-my %FRESH = map { ( $_ => 'fresh' ) } keys %SEALED;
 my %LOST  = ( nodes => {%FRESH}, target => 0, init => { rc => 0, initialized => 1, answer_lost => 1 } );
 for my $case (
 	[ 'a node is silent after init', after => { '10.0.20.5' => 'sealed', '10.0.20.6' => 'sealed', '10.0.20.7' => 'silent' } ],
@@ -437,6 +447,8 @@ subtest 'the sealed end says why for every key outcome, naming no key' => sub {
 	my $handoff = '/secret/lab/openbao/vault/seal/handoff';
 	my $why     = \&Genesis::Hook::PostDeploy::Openbao::_no_key_reason;
 	like( $why->( { source => 'handed', count => 3 } ), qr/^gave every node the 3 unseal keys that pre-deploy handed over, and no node opened/, 'handed keys' );
+	like( $why->( { source => 'handed', count => 3, origin => 'pre-deploy' } ), qr/^gave every node the 3 unseal keys that pre-deploy handed over, and no node opened/, 'keys from pre-deploy' );
+	like( $why->( { source => 'handed', count => 5, origin => 'init' } ), qr/^gave every node the 5 unseal keys that init made, and no node opened/, 'keys from init' );
 	like( $why->( { source => 'backup', count => 2, path => $keys } ), qr/^gave every node the 2 unseal keys at \Q$keys\E, and no node opened/, 'backup keys' );
 	like( $why->( { none => 'both_copies', path => $keys, handoff => $handoff } ),
 		qr/^used no unseal key, because the deploying vault holds both unseal keys at \Q$keys\E and a handoff record at \Q$handoff\E/, 'both copies' );

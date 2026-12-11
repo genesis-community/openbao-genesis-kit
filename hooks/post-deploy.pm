@@ -575,7 +575,7 @@ sub _auto_init_if_needed {
 		if (ref($shares) eq 'ARRAY' && @$shares) {
 			info("");
 			info("Unsealing every node of the newly initialized OpenBAO...");
-			$self->_unseal_all_nodes($shares);
+			$self->_unseal_all_nodes($shares, 'init');
 		} elsif (!$init_hook->{unsealed}) {
 			info("");
 			info("OpenBAO is initialized and still sealed.");
@@ -674,7 +674,8 @@ sub _no_key_reason {
 	my ($outcome) = @_;
 	my ($none, $path) = ($outcome->{none} // '', $outcome->{path} // 'vault/seal/keys');
 	my $failed = ($outcome->{failed} // '') eq 'denied' ? 'the vault denied the read' : 'the read did not finish';
-	return sprintf('gave every node the %d unseal keys that pre-deploy handed over, and no node opened with them', $outcome->{count} // 0)
+	return sprintf('gave every node the %d unseal keys that %s, and no node opened with them', $outcome->{count} // 0,
+		($outcome->{origin} // '') eq 'init' ? 'init made' : 'pre-deploy handed over')
 		if ($outcome->{source} // '') eq 'handed';
 	return sprintf('gave every node the %d unseal keys at %s, and no node opened with them', $outcome->{count} // 0, $path)
 		if ($outcome->{source} // '') eq 'backup';
@@ -761,14 +762,15 @@ sub _predeploy_seal_keys {
 # sealed barrier, so a fresh deploy or a rolling update leaves the peers sealed
 # even when the targeted node is open. The unseal addon enumerates the nodes
 # through BOSH and unseals each one through its own API, using the keys
-# handed in here when there are any. Failure is reported, never fatal.
-# Returns 1 when every node ends up unsealed, else 0.
+# handed in here when there are any, and the second argument says where
+# they came from, 'init' or, by default, 'pre-deploy'. Failure is reported,
+# never fatal. Returns 1 when every node ends up unsealed, else 0.
 #
 # What the addon found out about the keys, its key_outcome, is kept as
 # unseal_outcome for _check_sealed_end, which also reads it as the sign that
-# this deploy has tried an unseal.
+# this deploy has tried an unseal. Handed keys carry their origin there.
 sub _unseal_all_nodes {
-	my ($self, $keys) = @_;
+	my ($self, $keys, $origin) = @_;
 	my $unseal_hook;
 	my $ok = eval {
 		require $self->{kit}->path('hooks/addon-unseal~u.pm');
@@ -783,7 +785,9 @@ sub _unseal_all_nodes {
 		$unseal_hook->perform();
 	};
 	$self->{unseal_outcome} = (ref($unseal_hook) && ref($unseal_hook->{key_outcome}) eq 'HASH')
-		? $unseal_hook->{key_outcome} : {};
+		? { %{ $unseal_hook->{key_outcome} } } : {};
+	$self->{unseal_outcome}{origin} = $origin // 'pre-deploy'
+		if ($self->{unseal_outcome}{source} // '') eq 'handed';
 	if ($@) {
 		info("#Y{WARNING:} Could not verify the remaining OpenBAO nodes: $@");
 		info("You can unseal them with: #G{genesis do $ENV{GENESIS_ENVIRONMENT} -- unseal}");
