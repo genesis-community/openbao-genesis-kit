@@ -15,7 +15,14 @@
 # what OpenBao 2.7 answers on sys/seal-status: an uninitialized node says
 # initialized false and sealed true with t 0, an initialized node that is
 # sealed says initialized true and sealed true with no cluster_id, and an
-# open node adds its cluster_id.
+# open node adds its cluster_id. On sys/health a sealed node answers HTTP
+# 503 and an uninitialized one 501, each with a JSON body and without a
+# cluster_id, which curl -sk prints with exit 0. On sys/unseal a node
+# takes every share, right or wrong, and raises its progress, and only at
+# the threshold does it combine them, when a wrong one ends the round with
+# an error and the progress back at 0. safe passes on what `vault status`
+# prints, and it turns the exit 2 of a sealed node into its own exit 1,
+# saying "!! exit status 2" on stderr.
 #
 # Requires the real genesis Perl library on GENESIS_LIB or ~/.genesis/lib,
 # same as the hooks themselves expect.
@@ -128,6 +135,20 @@ sub deploy {
 		@doc{qw/sealed cluster_name cluster_id/} = ( JSON::PP::false, 'vault-cluster-a', 'cluster-a' ) if $n->{state} eq 'open';
 		return ( JSON::PP->new->canonical->encode( \%doc ), 0, '' );
 	};
+	# health - a sys/health body as OpenBao 2.7 writes it, whose HTTP code
+	# curl -sk drops: 200 when open, 503 when sealed, 501 when uninitialized.
+	my $health = sub {
+		my ( $state, $id ) = @_;
+		my %doc = (
+			initialized => $state eq 'fresh' ? JSON::PP::false : JSON::PP::true,
+			sealed      => $state eq 'open' ? JSON::PP::false : JSON::PP::true,
+			standby     => $state eq 'open' ? JSON::PP::false : JSON::PP::true,
+			replication_performance_mode => 'disabled', replication_dr_mode => 'disabled',
+			server_time_utc => 1796950000, version => '2.7.2',
+		);
+		@doc{qw/cluster_name cluster_id/} = ( "vault-$id", $id ) if $state eq 'open';
+		return JSON::PP->new->canonical->encode( \%doc );
+	};
 	my ( @said, @addon_said, @argv );
 	my $answer = sub {
 		my ( $cmd, $opts ) = @_;
@@ -138,15 +159,22 @@ sub deploy {
 			return ( '{"errors":["no healthy upstream"]}', 0, '' ) if $n->{state} eq 'errors';
 			my $key = eval { JSON::PP::decode_json( $opts->{stdin} // '' )->{key} } // '';
 			return ( '{"errors":["Vault is not initialized"]}', 0, '' ) if $n->{state} eq 'fresh';
-			return ( '{"errors":["cipher: message authentication failed"]}', 0, '' ) unless $good{$key};
-			$n->{state} = 'open' if ++$n->{progress} >= 3;
-			$n->{progress} = 0 if $n->{state} eq 'open';
+			$n->{wrong}++ unless $good{$key};
+			if ( ++$n->{progress} >= 3 ) {
+				$n->{progress} = 0;
+				return ( '{"errors":["cipher: message authentication failed"]}', 0, '' ) if delete $n->{wrong};
+				$n->{state} = 'open';
+			}
 			return $seal_status->($1);
+		}
+		if ( $cmd =~ m{https://10\.99\.0\.10:8200/v1/sys/health\b} ) {
+			return ( $health->( 'open', 'cluster-mgmt' ), 0, '' );
 		}
 		if ( $cmd =~ m{https://([\d.]+)/v1/sys/health\b} ) {
 			my $n = $nodes{$1};
-			return ( '', 7, '' ) if !$n || $n->{state} ne 'open';
-			return ( '{"initialized":true,"sealed":false,"standby":false,"cluster_id":"cluster-a"}', 0, '' );
+			return ( '', 7, '' ) if !$n || $n->{state} eq 'silent';
+			return ( '{"errors":["no healthy upstream"]}', 0, '' ) if $n->{state} eq 'errors';
+			return ( $health->( $n->{state}, 'cluster-a' ), 0, '' );
 		}
 		if ( $cmd =~ m{https://([\d.]+)/v1/sys/init\b} ) {
 			my $n = $nodes{$1};
@@ -159,9 +187,10 @@ sub deploy {
 			return ( '', 1, "!! Target 'lab-openbao' (from -T) not found in ~/.saferc\n" )
 				if exists( $o{target} ) && !$o{target} || !$first || $nodes{$first}{state} eq 'silent';
 			my $st = $nodes{$first}{state};
+			my @exit = $st eq 'open' ? ( 0, '' ) : ( 1, "!! exit status 2\n" );
 			return $cmd =~ /json/
-				? ( sprintf( '{"initialized":%s,"sealed":%s}', $st eq 'fresh' ? 'false' : 'true', $st eq 'open' ? 'false' : 'true' ), 2, '' )
-				: ( sprintf( "Initialized        %s\nSealed             %s", $st eq 'fresh' ? 'false' : 'true', $st eq 'open' ? 'false' : 'true' ), 2, '' );
+				? ( sprintf( '{"initialized":%s,"sealed":%s}', $st eq 'fresh' ? 'false' : 'true', $st eq 'open' ? 'false' : 'true' ), @exit )
+				: ( sprintf( "Initialized        %s\nSealed             %s", $st eq 'fresh' ? 'false' : 'true', $st eq 'open' ? 'false' : 'true' ), @exit );
 		}
 		return ( '', 1, "!! unexpected command\n" );
 	};
