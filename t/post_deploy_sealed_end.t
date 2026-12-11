@@ -409,6 +409,22 @@ subtest 'a deploy with good keys unseals every node on IPv6 addresses' => sub {
 	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
 };
 
+subtest 'a fresh cluster on IPv6 addresses is initialized' => sub {
+	my %fresh6 = map { ( $_ => 'fresh' ) } keys %SEALED6;
+	my $r = deploy( nodes => \%fresh6, target => 0, init => { rc => 1, initialized => 1, seal_keys => [@GOOD] }, after => {%SEALED6} );
+	ok( $r->{rc}, 'succeeds' );
+	like( $r->{text}, qr/Detected .*uninitialized OpenBAO/, 'finds every node uninitialized, so init runs' );
+	unlike( $r->{text}, qr/Could not tell whether OpenBAO is initialized/, 'does not count the nodes as silent' );
+	is_deeply( [ sort values %{ $r->{nodes} } ], [qw/open open open/], 'every node is open' );
+};
+
+subtest 'a follower on an IPv6 address waits to join' => sub {
+	my $r = deploy( nodes => { %SEALED6, 'fd00:20::7' => 'fresh' }, keys => \@GOOD );
+	ok( $r->{rc}, 'succeeds, since two nodes are open' );
+	like( $r->{text}, qr/has not joined the cluster/, 'holds the follower back until it joins' );
+	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
+};
+
 subtest 'a partly sealed cluster does not fail the deploy' => sub {
 	my $r = deploy( nodes => { %SEALED, '10.0.20.5' => 'open' }, vault => $BOTH );
 	ok( $r->{rc}, 'succeeds, since followers may still be joining' );
