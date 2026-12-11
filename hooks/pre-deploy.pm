@@ -169,29 +169,23 @@ sub perform {
 		# unseal it. A check that does not finish may hide a record.
 		my $handoff = $base . 'vault/seal/handoff';
 		my ($beside, $beside_failed) = Genesis::Hook::Openbao::SealCustody::secret_exists($service, $handoff);
-		unless (defined $beside) {
-			info(
-				'[[  - #Yr{#@{!} warning} >>the kit could not check for a handoff record at %s, because %s. A record '.
-				'there would mean the keys at %s belong to an earlier cluster, so it hands none of them to the unseal '.
-				'after deployment',
-				$handoff, $beside_failed eq 'denied' ? 'the vault denied the read' : 'the check did not finish', $path
-			);
-			return $self->done(1);
-		}
+		return $self->_refuse_unless_holders($state, sprintf(
+			'the kit could not check for a handoff record at %s, because %s. A record there would mean the keys at '.
+			'%s belong to an earlier cluster, so it hands none of them to the unseal after deployment',
+			$handoff, $beside_failed eq 'denied' ? 'the vault denied the read' : 'the check did not finish', $path
+		)) unless defined $beside;
 		if ($beside) {
 			my $target = eval { $service->name };
-			info(
-				'[[  - #Yr{#@{!} warning} >>the deploying vault holds unseal keys at %s and also a handoff record at %s. '.
-				'One of them belongs to an earlier cluster, and the kit cannot tell which, so it hands no keys to the '.
-				'unseal after deployment, and the seal holders or an operator unseal the cluster',
+			return $self->_refuse_unless_holders($state, sprintf(
+				'the deploying vault holds unseal keys at %s and also a handoff record at %s. One of them belongs to '.
+				'an earlier cluster, and the kit cannot tell which, so it hands no keys to the unseal after deployment, '.
+				'and the seal holders or an operator unseal the cluster',
 				$path, $handoff
-			);
-			info(
-				'[[  - >>retire the earlier cluster\'s copy, keeping every version, with #G{%s} or #G{%s}',
+			), [
+				'Retire the earlier cluster\'s copy, keeping every version, with #G{%s} or #G{%s}.',
 				Genesis::Hook::Openbao::SealCustody::retire_command($target, $path),
 				Genesis::Hook::Openbao::SealCustody::retire_command($target, $handoff)
-			);
-			return $self->done(1);
+			]);
 		}
 
 		# An initialized cluster must be able to open with this copy alone,
@@ -248,6 +242,12 @@ sub perform {
 	my ($handoff, $handoff_failed) = defined($base) ? $self->_read_secret($service, $base . 'vault/seal/handoff') : ();
 	return $self->_refuse_unread($base . 'vault/seal/handoff', $handoff_failed, $state) if $handoff_failed && $state ne 'fresh';
 	if ($handoff) {
+		return $self->_refuse_unless_holders($state, sprintf(
+			'the deploying vault holds no unseal keys at %s, only a handoff record at %s, which says the seal holders '.
+			'named there keep the shares, but params.seal_holders is not set, so nothing unseals the cluster after deployment',
+			$path, $base . 'vault/seal/handoff'
+		), [ 'Set params.seal_holders to the holders named in that record, and they unseal the cluster after deployment.' ])
+			unless $self->_holder_mode;
 		info(
 			'[[  - >>the shares are held by the seal holders named in the handoff record, '.
 			'so the holders unseal this cluster after deployment'
@@ -294,6 +294,32 @@ sub _refuse {
 		'OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes'
 	);
 	return $self->done(0);
+}
+# }}}
+
+# _refuse_unless_holders - stop a deploy that would leave every node sealed {{{
+# Outside holder mode, an initialized cluster whose keys go to no one ends
+# the deploy sealed on every node, and post-deploy fails it only after BOSH
+# has restarted, and so sealed, a cluster that may be serving. This refuses
+# such a deploy before BOSH runs, which the override lifts. In holder mode
+# the holders unseal the cluster after the deploy, and a cluster that is
+# not initialized has nothing to seal, so both only get a warning. Takes
+# the state, the reason, which completes "Refusing to deploy, because ...",
+# and the paragraphs of advice, each a format and its arguments.
+sub _refuse_unless_holders {
+	my ($self, $state, $why, @advice) = @_;
+	return $self->_refuse("this cluster is initialized, and $why", @advice)
+		if $state eq 'initialized' && !$self->_holder_mode;
+	info('[[  - #Yr{#@{!} warning} >>%s', $why);
+	info('[[  - >>' . $_->[0], @{$_}[1 .. $#$_]) for @advice;
+	return $self->done(1);
+}
+# }}}
+
+# _holder_mode - whether params.seal_holders is set, as init decides {{{
+sub _holder_mode {
+	my ($self) = @_;
+	return defined(scalar eval { $self->env->lookup('params.seal_holders', undef) }) ? 1 : 0;
 }
 # }}}
 

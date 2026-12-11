@@ -268,6 +268,7 @@ package MockPreEnv {
 		my ( $self, $key, $default ) = @_;
 		return $self->{domain} if $key eq 'params.openbao_domain' && defined $self->{domain};
 		return $self->{unseal_after} if $key eq 'genesis.unseal_vault_after_deploy' && exists $self->{unseal_after};
+		return $self->{holders} if $key eq 'params.seal_holders' && $self->{holders};
 		return $default;
 	}
 	sub exodus_lookup {
@@ -440,6 +441,7 @@ subtest 'pre-deploy reads nothing from a load balancer in front of this cluster'
 #   env      the class of the environment, default MockPreEnv
 #   exodus_vault  the vault a RealExodusEnv reads its exodus record from
 #   target_vault  a vault to use as the env-name safe target
+#   holders  params.seal_holders, which makes this holder mode
 sub predeploy_cluster {
 	my (%o) = @_;
 	no strict 'refs';
@@ -477,6 +479,7 @@ sub predeploy_cluster {
 		exodus => $o{exodus},
 		exodus_dies => $o{exodus_dies},
 		exodus_vault => $o{exodus_vault},
+		holders => $o{holders},
 		( exists $o{unseal_after} ? ( unseal_after => $o{unseal_after} ) : () ),
 	);
 	my $self    = bless { env => $env }, 'Genesis::Hook::PreDeploy::Openbao';
@@ -566,10 +569,36 @@ subtest 'pre-deploy reads nothing through the safe target when the override is s
 	ok( !$r->{target_reads}, 'reads nothing through the safe target' );
 };
 
-subtest 'pre-deploy deploys an initialized cluster with a handoff record' => sub {
-	my $r = predeploy_cluster( label => 'handoff', health => { '10.0.20.5' => $OPEN }, handoff => 1 );
+my $HOLDERS = [ { name => 'alice' } ];
+
+subtest 'pre-deploy deploys an initialized cluster with a handoff record in holder mode' => sub {
+	my $r = predeploy_cluster( label => 'handoff', health => { '10.0.20.5' => $OPEN }, handoff => 1, holders => $HOLDERS );
 	is( $r->{rc}, 1, 'goes ahead' );
-	like( $r->{text}, qr/holders/, 'says the holders unseal it' );
+	like( $r->{text}, qr/holders unseal this cluster after deployment/, 'says the holders unseal it' );
+};
+
+# Outside holder mode nothing unseals a cluster whose shares only holders
+# keep, so pre-deploy stops before BOSH restarts and seals it.
+subtest 'pre-deploy refuses an initialized cluster with only a handoff record outside holder mode' => sub {
+	for my $case ( [ open => $OPEN ], [ sealed => $SEALED ] ) {
+		my ( $label, $health ) = @$case;
+		my $r = predeploy_cluster( label => "handoff-only-$label", health => { '10.0.20.5' => $health }, handoff => 1 );
+		is( $r->{rc}, 0, "refuses, so the deploy stops before BOSH ($label)" );
+		ok( !-e $r->{file}, "writes no key file ($label)" );
+		like( $r->{text}, qr/Refusing to deploy/, "says it refuses ($label)" );
+		like( $r->{text}, qr{only a handoff record at /secret/lab/openbao/vault/seal/handoff}, "names the record ($label)" );
+		like( $r->{text}, qr/params\.seal_holders is not set/, "says holder mode is off ($label)" );
+		like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes/, "names the override ($label)" );
+	}
+	local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
+	my $r = predeploy_cluster( label => 'handoff-only-override', health => { '10.0.20.5' => $OPEN }, handoff => 1 );
+	is( $r->{rc}, 1, 'goes ahead when the override is set' );
+};
+
+subtest 'pre-deploy deploys a fresh cluster with only a handoff record outside holder mode' => sub {
+	my $r = predeploy_cluster( label => 'handoff-only-fresh', health => { '10.0.20.5' => $FRESH }, handoff => 1 );
+	is( $r->{rc}, 1, 'goes ahead, since a fresh cluster has nothing to seal' );
+	unlike( $r->{text}, qr/Refusing/, 'does not refuse' );
 };
 
 subtest 'pre-deploy deploys a cluster that is not initialized or not there yet' => sub {
@@ -1149,10 +1178,19 @@ my @PLAIN = map { share($_) } qw/PLAINONE PLAINTWO PLAINTHREE/;
 my %PLAIN = ( key1 => $PLAIN[0], key2 => $PLAIN[1], key3 => $PLAIN[2] );
 
 subtest 'pre-deploy hands on no plain keys when a handoff record is also there' => sub {
-	for my $case ( [ initialized => { '10.0.20.5' => $OPEN } ], [ sealed => { '10.0.20.5' => $SEALED } ], [ fresh => { '10.0.20.5' => $FRESH } ] ) {
-		my ( $state, $health ) = @$case;
-		my $r = predeploy_cluster( label => "beside-$state", health => $health, data => {%PLAIN}, handoff => 1 );
-		is( $r->{rc}, 1, "goes ahead, since the holders may hold this cluster's shares ($state)" );
+	for my $case (
+		[ 'initialized, holder mode', { '10.0.20.5' => $OPEN },   1, $HOLDERS ],
+		[ 'sealed, holder mode',      { '10.0.20.5' => $SEALED }, 1, $HOLDERS ],
+		[ 'fresh, holder mode',       { '10.0.20.5' => $FRESH },  1, $HOLDERS ],
+		[ 'initialized',              { '10.0.20.5' => $OPEN },   0 ],
+		[ 'sealed',                   { '10.0.20.5' => $SEALED }, 0 ],
+		[ 'fresh',                    { '10.0.20.5' => $FRESH },  1 ],
+	) {
+		my ( $state, $health, $goes, $holders ) = @$case;
+		my $r = predeploy_cluster( label => "beside-$state", health => $health, data => {%PLAIN}, handoff => 1, holders => $holders );
+		is( $r->{rc}, $goes, $goes ? "goes ahead, since the holders may unseal it or nothing is sealed ($state)"
+			: "refuses, since every node would end sealed ($state)" );
+		like( $r->{text}, $goes ? qr/\A(?!.*Refusing)/s : qr/Refusing to deploy/, ( $goes ? 'does not refuse' : 'says it refuses' ) . " ($state)" );
 		ok( !-e $r->{file}, "writes no key file ($state)" );
 		like( $r->{text}, qr/earlier cluster/, "says one copy belongs to an earlier cluster ($state)" );
 		like( $r->{text}, qr{safe -T mgmt-vault move -d secret/lab/openbao/vault/seal/keys secret/lab/openbao/vault/seal/keys-retired},
@@ -1167,15 +1205,35 @@ subtest 'pre-deploy hands on no plain keys when the handoff check does not finis
 	my $r = predeploy_cluster( label => 'beside-denied', health => { '10.0.20.5' => $OPEN }, data => {%PLAIN}, deny_handoff => 1 );
 	ok( !-e $r->{file}, 'writes no key file' );
 	like( $r->{text}, qr/could not check/, 'says the check did not finish' );
+	is( $r->{rc}, 0, 'refuses outside holder mode, since every node would end sealed' );
+	like( $r->{text}, qr/Refusing to deploy/, 'says it refuses' );
+	$r = predeploy_cluster( label => 'beside-denied-holders', health => { '10.0.20.5' => $OPEN }, data => {%PLAIN}, deny_handoff => 1,
+		holders => $HOLDERS );
+	is( $r->{rc}, 1, 'goes ahead in holder mode' );
+	ok( !-e $r->{file}, 'still writes no key file in holder mode' );
+	{
+		local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
+		$r = predeploy_cluster( label => 'beside-denied-override', health => { '10.0.20.5' => $OPEN }, data => {%PLAIN}, deny_handoff => 1 );
+		is( $r->{rc}, 1, 'goes ahead when the override is set' );
+		ok( !-e $r->{file}, 'still writes no key file under the override' );
+	}
+};
+
+subtest 'pre-deploy deploys beside a handoff record when the override is set' => sub {
+	local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
+	my $r = predeploy_cluster( label => 'beside-override', health => { '10.0.20.5' => $OPEN }, data => {%PLAIN}, handoff => 1 );
+	is( $r->{rc}, 1, 'goes ahead' );
+	ok( !-e $r->{file}, 'writes no key file' );
+	like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY is set/, 'says why' );
 };
 
 for my $kind (@VAULT_KINDS) {
 	my ( $what, $class ) = @$kind;
 	subtest "pre-deploy hands on no plain keys beside a handoff record through safe ($what)" => sub {
-		my $r = predeploy_cluster( label => "real-beside-$class", health => { '10.0.20.5' => $OPEN },
+		my $r = predeploy_cluster( label => "real-beside-$class", health => { '10.0.20.5' => $OPEN }, holders => $HOLDERS,
 			service => real_vault( $class, $KEYS => { data => {%PLAIN} }, $HANDOFF => { data => { share1 => 'CIPHERTEXT' } } ) );
 		FakeSafe::stop();
-		is( $r->{rc}, 1, 'goes ahead' );
+		is( $r->{rc}, 1, 'goes ahead in holder mode' );
 		ok( !-e $r->{file}, 'writes no key file' );
 		$r = predeploy_cluster( label => "real-alone-$class", health => { '10.0.20.5' => $OPEN },
 			service => real_vault( $class, $KEYS => { data => {%PLAIN} } ) );
