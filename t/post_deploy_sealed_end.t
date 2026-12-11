@@ -427,7 +427,9 @@ subtest 'a sealed cluster that BOSH cannot list only warns' => sub {
 subtest 'a sealed cluster that is the deploying vault is left to Genesis' => sub {
 	my $r = deploy( nodes => {%SEALED}, vault => MockVault->new( url => 'https://10.0.20.5' ) );
 	ok( $r->{rc}, 'succeeds, since Genesis core unseals its own secrets vault' );
-	like( $r->{text}, qr/deploying vault is this OpenBAO, so Genesis/, 'says Genesis unseals it' );
+	like( $r->{text}, qr/deploying vault is this OpenBAO, so the kit takes no key from it, and the unseal that Genesis runs for its own secrets vault before this hook did not open it/,
+		'says the unseal Genesis ran before the hook did not open it' );
+	unlike( $r->{text}, qr/Genesis unseals it after the deploy/, 'does not say Genesis has yet to unseal it' );
 	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal' );
 };
 

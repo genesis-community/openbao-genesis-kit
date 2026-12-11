@@ -600,7 +600,8 @@ sub _auto_init_if_needed {
 #   - no node is initialized, which _auto_init_if_needed has judged;
 #   - BOSH lists no nodes, or a node does not answer, so the kit cannot tell;
 #   - the deploying vault is this cluster, which Genesis core unseals in
-#     its own post-deploy step, before it runs this hook, on every build;
+#     its own post-deploy step, before it runs this hook, on every build,
+#     so the kit has nothing to add when that unseal left it sealed;
 #   - the operator set OPENBAO_DEPLOY_SEALED, for a site whose keys are
 #     unsealed by hand outside holder mode, or
 #     OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY, which says the same.
@@ -630,7 +631,7 @@ sub _check_sealed_end {
 
 	my $outcome = $self->{unseal_outcome} // {};
 	if (($outcome->{none} // '') eq 'deploying_vault_is_cluster') {
-		info("#Y{!} Every OpenBAO node is sealed. The deploying vault is this OpenBAO, so Genesis unseals it after the deploy, as reported above, and the kit takes no key from it.");
+		info("#Y{!} Every OpenBAO node is sealed. The deploying vault is this OpenBAO, so the kit takes no key from it, and the unseal that Genesis runs for its own secrets vault before this hook did not open it.");
 		info("Unseal it with: #G{genesis %s do unseal}", $name);
 		return 1;
 	}
