@@ -68,6 +68,11 @@ sub perform {
 		if @joining;
 	@results = sort { $a->{index} <=> $b->{index} } @results;
 
+	# How many nodes answered at all, so that post-deploy can tell keys
+	# that no node took from keys that every node turned down.
+	$self->{key_outcome}{answered} = scalar(grep { $_->{message} ne 'unreachable' } @results)
+		if ref($self->{key_outcome}) eq 'HASH' && $self->{key_outcome}{source};
+
 	my @sealed = grep { !$_->{unsealed} } @results;
 
 	info("");
@@ -477,7 +482,8 @@ sub _cluster_id {
 #
 # It also leaves key_outcome behind, so that post-deploy can say why a
 # deploy that ends with every node sealed used no key. That is either
-# { source => 'handed' or 'backup', count => N, path => P for a backup },
+# { source => 'handed' or 'backup', count => N, path => P for a backup,
+#   answered => how many nodes answered during the unseal },
 # or { none => why, ... } with one of these reasons and what it names:
 #   both_copies                 path, handoff, retire (the two commands)
 #   handoff_unchecked           path, handoff, failed ('denied' or 'failed')

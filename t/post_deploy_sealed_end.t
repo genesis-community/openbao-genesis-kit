@@ -95,9 +95,10 @@ package main;
 }
 
 # deploy - run post-deploy after a deploy that BOSH reports as a success.
-#   nodes     { ip => 'sealed', 'open', 'fresh', 'silent', or 'errors' },
-#             where errors answers every request with an errors body, as a
-#             proxy in front of a node that is down can
+#   nodes     { ip => 'sealed', 'open', 'fresh', 'silent', 'errors', or
+#             'late' }, where errors answers every request with an errors
+#             body, as a proxy in front of a node that is down can, and
+#             late is silent to the unseal addon and sealed afterwards
 #   keys      what pre-deploy handed over, one key per line
 #   vault     the deploying vault, a MockVault
 #   holders   params.seal_holders, which makes this holder mode
@@ -199,16 +200,22 @@ sub deploy {
 		}
 		return ( '', 1, "!! unexpected command\n" );
 	};
+	# A late node is still starting while the unseal addon runs, so curl
+	# times out on it then, and it answers sealed by the time post-deploy
+	# checks, as nodes can after a stemcell upgrade.
 	my $runner = sub {
-		my $said = shift;
+		my $who = shift // 'hook';
 		return sub {
 			my $opts = ref( $_[0] ) eq 'HASH' ? shift : {};
 			push @argv, @_;
-			return $answer->( join( ' ', @_ ), $opts );
+			my $cmd = join( ' ', @_ );
+			return ( '', 28, '' )
+				if $who eq 'addon' && $cmd =~ m{https://$NODE/v1/sys/} && ( $nodes{$1}{state} // '' ) eq 'late';
+			return $answer->( $cmd, $opts );
 		};
 	};
-	local *Genesis::Hook::PostDeploy::Openbao::run   = $runner->();
-	local *Genesis::Hook::Addon::Openbao::Unseal::run = $runner->();
+	local *Genesis::Hook::PostDeploy::Openbao::run   = $runner->('hook');
+	local *Genesis::Hook::Addon::Openbao::Unseal::run = $runner->('addon');
 	my $record = sub { my $to = shift; return sub { my $f = shift // ''; push @$to, @_ ? sprintf( $f, @_ ) : $f } };
 	local *Genesis::Hook::PostDeploy::Openbao::info   = $record->( \@said );
 	local *Genesis::Hook::Addon::Openbao::Unseal::info = $record->( \@said );
@@ -324,6 +331,17 @@ subtest 'a deploy fails when the shares init made open no node, and says init ma
 	like( $r->{text}, qr/gave every node the 3 unseal keys that init made, and no node opened/, 'says init made the keys it used' );
 	unlike( $r->{text}, qr/pre-deploy handed over/, 'does not say pre-deploy handed them over' );
 	is( $r->{unseals}, 1, 'tries the unseal once' );
+	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
+};
+
+subtest 'a deploy whose nodes did not answer the unseal says no key reached them' => sub {
+	my %late = map { ( $_ => 'late' ) } keys %SEALED;
+	my $r = deploy( nodes => {%late}, keys => \@GOOD );
+	ok( !$r->{rc}, 'fails' );
+	like( $r->{text}, qr/had the 3 unseal keys that pre-deploy handed over, but no node answered while it unsealed, so no key reached a node/,
+		'says no node answered the unseal' );
+	unlike( $r->{text}, qr/no node opened with them/, 'does not say the keys opened nothing' );
+	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal, which the same keys can still open' );
 	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
 };
 
@@ -483,6 +501,12 @@ subtest 'the sealed end says why for every key outcome, naming no key' => sub {
 	like( $why->( { source => 'handed', count => 3, origin => 'pre-deploy' } ), qr/^gave every node the 3 unseal keys that pre-deploy handed over, and no node opened/, 'keys from pre-deploy' );
 	like( $why->( { source => 'handed', count => 5, origin => 'init' } ), qr/^gave every node the 5 unseal keys that init made, and no node opened/, 'keys from init' );
 	like( $why->( { source => 'backup', count => 2, path => $keys } ), qr/^gave every node the 2 unseal keys at \Q$keys\E, and no node opened/, 'backup keys' );
+	like( $why->( { source => 'backup', count => 2, path => $keys, answered => 1 } ), qr/^gave every node the 2 unseal keys at \Q$keys\E, and no node opened/,
+		'backup keys that a node answered' );
+	like( $why->( { source => 'backup', count => 2, path => $keys, answered => 0 } ),
+		qr/^had the 2 unseal keys at \Q$keys\E, but no node answered while it unsealed, so no key reached a node$/, 'backup keys that no node answered' );
+	like( $why->( { source => 'handed', count => 3, origin => 'init', answered => 0 } ),
+		qr/^had the 3 unseal keys that init made, but no node answered while it unsealed/, 'init keys that no node answered' );
 	like( $why->( { none => 'both_copies', path => $keys, handoff => $handoff } ),
 		qr/^used no unseal key, because the deploying vault holds both unseal keys at \Q$keys\E and a handoff record at \Q$handoff\E/, 'both copies' );
 	like( $why->( { none => 'handoff_unchecked', path => $keys, handoff => $handoff, failed => 'denied' } ),

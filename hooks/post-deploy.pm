@@ -675,11 +675,16 @@ sub _no_key_reason {
 	my ($outcome) = @_;
 	my ($none, $path) = ($outcome->{none} // '', $outcome->{path} // 'vault/seal/keys');
 	my $failed = ($outcome->{failed} // '') eq 'denied' ? 'the vault denied the read' : 'the read did not finish';
-	return sprintf('gave every node the %d unseal keys that %s, and no node opened with them', $outcome->{count} // 0,
-		($outcome->{origin} // '') eq 'init' ? 'init made' : 'pre-deploy handed over')
-		if ($outcome->{source} // '') eq 'handed';
-	return sprintf('gave every node the %d unseal keys at %s, and no node opened with them', $outcome->{count} // 0, $path)
-		if ($outcome->{source} // '') eq 'backup';
+	my $source = $outcome->{source} // '';
+	if ($source eq 'handed' || $source eq 'backup') {
+		my $keys = sprintf('the %d unseal keys %s', $outcome->{count} // 0,
+			$source eq 'backup' ? "at $path" : ($outcome->{origin} // '') eq 'init' ? 'that init made' : 'that pre-deploy handed over');
+		# Nodes that were still starting answer sealed by now, though no key
+		# reached them, and the same keys may still open them.
+		return "had $keys, but no node answered while it unsealed, so no key reached a node"
+			if defined($outcome->{answered}) && !$outcome->{answered};
+		return "gave every node $keys, and no node opened with them";
+	}
 	return sprintf('used no unseal key, because the deploying vault holds both unseal keys at %s and a handoff record at %s. '.
 		'One of them belongs to an earlier cluster, and the kit cannot tell which', $path, $outcome->{handoff})
 		if $none eq 'both_copies';
