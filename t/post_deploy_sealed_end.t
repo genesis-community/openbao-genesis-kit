@@ -88,7 +88,9 @@ package main;
 }
 
 # deploy - run post-deploy after a deploy that BOSH reports as a success.
-#   nodes     { ip => 'sealed', 'open', 'fresh', or 'silent' }
+#   nodes     { ip => 'sealed', 'open', 'fresh', 'silent', or 'errors' },
+#             where errors answers every request with an errors body, as a
+#             proxy in front of a node that is down can
 #   keys      what pre-deploy handed over, one key per line
 #   vault     the deploying vault, a MockVault
 #   holders   params.seal_holders, which makes this holder mode
@@ -116,6 +118,7 @@ sub deploy {
 		my ($ip) = @_;
 		my $n = $nodes{$ip};
 		return ( '', 7, '' ) if !$n || $n->{state} eq 'silent';
+		return ( '{"errors":["no healthy upstream"]}', 0, '' ) if $n->{state} eq 'errors';
 		my %doc = (
 			type => 'shamir', initialized => JSON::PP::true, sealed => JSON::PP::true,
 			t => 3, n => 5, progress => $n->{progress}, recovery_seal => JSON::PP::false,
@@ -132,6 +135,7 @@ sub deploy {
 		if ( $cmd =~ m{https://([\d.]+)/v1/sys/unseal\b} ) {
 			my $n = $nodes{$1};
 			return ( '', 7, '' ) if !$n || $n->{state} eq 'silent';
+			return ( '{"errors":["no healthy upstream"]}', 0, '' ) if $n->{state} eq 'errors';
 			my $key = eval { JSON::PP::decode_json( $opts->{stdin} // '' )->{key} } // '';
 			return ( '{"errors":["Vault is not initialized"]}', 0, '' ) if $n->{state} eq 'fresh';
 			return ( '{"errors":["cipher: message authentication failed"]}', 0, '' ) unless $good{$key};
@@ -147,6 +151,7 @@ sub deploy {
 		if ( $cmd =~ m{https://([\d.]+)/v1/sys/init\b} ) {
 			my $n = $nodes{$1};
 			return ( '', 7, '' ) if !$n || $n->{state} eq 'silent';
+			return ( '{"errors":["no healthy upstream"]}', 0, '' ) if $n->{state} eq 'errors';
 			return ( sprintf( '{"initialized":%s}', $n->{state} eq 'fresh' ? 'false' : 'true' ), 0, '' );
 		}
 		if ( $cmd =~ /^safe -T lab-openbao vault status/ ) {
@@ -311,6 +316,20 @@ subtest 'a sealed cluster with a silent node only warns' => sub {
 	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal' );
 };
 
+subtest 'a node that answers without a seal status counts as silent' => sub {
+	my $r = deploy( nodes => { %SEALED, '10.0.20.7' => 'errors' }, vault => $BOTH );
+	ok( $r->{rc}, 'succeeds, since that node may be open' );
+	like( $r->{text}, qr/Could not tell whether every OpenBAO node is unsealed/, 'says it cannot tell' );
+	unlike( $r->{text}, qr/ERROR/, 'reports no error' );
+};
+
+subtest 'a node that BOSH lists with no IP counts as silent' => sub {
+	my $r = deploy( nodes => { '10.0.20.5' => 'sealed', '10.0.20.6' => 'sealed' }, vault => $BOTH,
+		bosh => { ips => [ '10.0.20.5', '10.0.20.6', '' ] } );
+	ok( $r->{rc}, 'succeeds, since that node may be open' );
+	like( $r->{text}, qr/Could not tell whether every OpenBAO node is unsealed/, 'says it cannot tell' );
+};
+
 subtest 'a sealed cluster that BOSH cannot list only warns' => sub {
 	my $r = deploy( nodes => {%SEALED}, vault => $BOTH, bosh => { fail => [ '', 1, "!! director unreachable\n" ] } );
 	ok( $r->{rc}, 'succeeds, since it cannot tell' );
@@ -338,6 +357,7 @@ subtest 'a cluster that no node reports initialized is left to the init check' =
 	my %fresh = map { ( $_ => 'fresh' ) } keys %SEALED;
 	my $r = deploy( nodes => \%fresh, target => 0, init => { rc => 1, initialized => 1 } );
 	ok( $r->{rc}, 'succeeds, since auto-init judges an uninitialized cluster' );
+	is( $r->{unseals}, 0, 'tries no unseal, which cannot open a node that holds nothing' );
 	unlike( $r->{text}, qr/every node is sealed/, 'does not say every node is sealed' );
 };
 
