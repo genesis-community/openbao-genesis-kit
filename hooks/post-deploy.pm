@@ -582,7 +582,7 @@ sub _auto_init_if_needed {
 # BOSH deployed it. In holder mode the holders unseal it after the deploy,
 # so a sealed end is normal there, and this returns 1 at once. Otherwise,
 # when no unseal has run in this deploy, which happens when safe could not
-# reach the cluster, every node gets the pre-deploy keys first. When every
+# reach the cluster, every node that answers gets the pre-deploy keys first. When every
 # node still answers sealed, and one is initialized, this says why the kit
 # used no key, names the next step, and returns 0, which fails the deploy.
 #
@@ -600,7 +600,7 @@ sub _check_sealed_end {
 	return 1 if $self->_holder_mode;
 
 	my $state = $self->_cluster_seal_state;
-	if ($state && !$state->{unsealed} && !$state->{silent} && $state->{initialized}
+	if ($state && !$state->{unsealed} && $state->{initialized}
 		&& !$self->{unseal_outcome} && !$self->{init_answer_lost}) {
 		info("");
 		info("Every OpenBAO node is #Y{sealed} - unsealing every node...");

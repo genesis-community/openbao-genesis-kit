@@ -283,6 +283,14 @@ subtest 'a deploy unseals nodes that the safe target cannot reach, and succeeds'
 	is_deeply( [ sort values %{ $r->{nodes} } ], [qw/open open open/], 'every node is open' );
 };
 
+subtest 'a deploy unseals the nodes that answer beside a silent one, when safe cannot reach the cluster' => sub {
+	my $r = deploy( nodes => { %SEALED, '10.0.20.5' => 'silent' }, keys => \@GOOD, target => 0 );
+	ok( $r->{rc}, 'succeeds' );
+	is( $r->{unseals}, 1, 'runs the unseal once' );
+	is_deeply( [ map { $r->{nodes}{$_} } sort keys %SEALED ], [qw/silent open open/], 'opens every node that answers' );
+	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
+};
+
 subtest 'a holder-mode deploy that leaves every node sealed still succeeds' => sub {
 	my $r = deploy( nodes => {%SEALED}, vault => MockVault->new( handoff => 1 ), holders => [ { name => 'a' } ] );
 	ok( $r->{rc}, 'succeeds, since the holders unseal it' );
