@@ -1,0 +1,297 @@
+#!/usr/bin/env perl
+# Coverage for the end of hooks/post-deploy.pm, where a deploy that leaves
+# an initialized cluster sealed on every node fails.
+#
+# A cluster whose every node is sealed serves nothing, though BOSH deployed
+# it. Outside holder mode, where the holders unseal the cluster after the
+# deploy, post-deploy fails such a deploy, says why the kit used no key,
+# and names the next step, so the operator learns of it from the exit
+# code. A node that is unsealed may lead followers that are still joining,
+# and a node that does not answer, or a BOSH that lists none, leaves the
+# kit unable to tell, so those only warn. A cluster that is the deploying
+# vault belongs to Genesis core, which unseals it before this hook runs.
+#
+# The hook runs with the real unseal addon, against a cluster modeled on
+# what OpenBao 2.7 answers on sys/seal-status: an uninitialized node says
+# initialized false and sealed true with t 0, an initialized node that is
+# sealed says initialized true and sealed true with no cluster_id, and an
+# open node adds its cluster_id.
+#
+# Requires the real genesis Perl library on GENESIS_LIB or ~/.genesis/lib,
+# same as the hooks themselves expect.
+
+use v5.20;
+use warnings;
+use FindBin;
+use File::Temp qw(tempdir);
+use Test::More;
+use JSON::PP;
+use Digest::SHA ();
+use lib "$FindBin::Bin/lib";
+use FakeBosh;
+
+require "$FindBin::Bin/../hooks/post-deploy.pm";
+require "$FindBin::Bin/../hooks/addon-unseal~u.pm";
+require "$FindBin::Bin/../hooks/addon-init~i.pm";
+
+$ENV{OPENBAO_ACTIVE_WAIT} = 0;
+$ENV{OPENBAO_UNSEAL_WAIT} = 0;
+$ENV{OPENBAO_JOIN_WAIT}   = 0;
+local $ENV{GENESIS_ENVIRONMENT} = 'lab-openbao';
+my $tmp = tempdir( CLEANUP => 1 );
+
+# share - a well-formed share, made from a label, as safe init stores one.
+sub share { unpack( 'H*', Digest::SHA::sha256( $_[0] ) ) . '01' }
+my @GOOD = map { share("GOOD$_") } 1 .. 3;
+my @OLD  = map { share("OLD$_") } 1 .. 3;
+
+package MockKit { sub new { bless {}, shift } sub path { "$FindBin::Bin/../$_[1]" } }
+
+package MockEnv {
+	sub new          { my ( $c, %a ) = @_; bless {%a}, $c }
+	sub name         { 'lab-openbao' }
+	sub bosh         { $_[0]{bosh} }
+	sub secrets_base { '/secret/lab/openbao/' }
+	sub lookup {
+		my ( $self, $key, $default ) = @_;
+		return $self->{holders} if $key eq 'params.seal_holders' && $self->{holders};
+		return $default;
+	}
+}
+
+# The deploying vault. data is the plain copy, and handoff puts a record
+# beside it.
+package MockVault {
+	sub new  { my ( $c, %a ) = @_; bless { url => 'https://10.99.0.10:8200', name => 'mgmt-vault', %a }, $c }
+	sub url  { $_[0]{url} }
+	sub name { $_[0]{name} }
+	sub has  { my ( $self, $path ) = @_; return $self->{handoff} && $path =~ m{vault/seal/handoff$} ? 1 : 0 }
+	sub read_flattened_secret {
+		my ( $self, $path ) = @_;
+		return $self->{handoff} ? { share1 => 'CIPHERTEXT' } : undef if $path =~ m{vault/seal/handoff$};
+		return $self->{data} && %{ $self->{data} } ? $self->{data} : undef if $path =~ m{vault/seal/keys$};
+		return undef;
+	}
+}
+
+package FakeInit {
+	sub new     { my ( $c, %a ) = @_; bless {%a}, $c }
+	sub perform { $_[0]{rc} }
+}
+
+package main;
+
+{
+	no warnings 'redefine', 'once';
+	*Genesis::Hook::Openbao::SealCustody::_lookup_name = sub { return () };
+	*Service::Vault::find_by_target = sub { return () };
+}
+
+# deploy - run post-deploy after a deploy that BOSH reports as a success.
+#   nodes     { ip => 'sealed', 'open', 'fresh', or 'silent' }
+#   keys      what pre-deploy handed over, one key per line
+#   vault     the deploying vault, a MockVault
+#   holders   params.seal_holders, which makes this holder mode
+#   bosh      FakeBosh options, which default to listing every node
+#   target    whether the env's safe target answers, by default yes
+#   init      the init addon's rc and the fields it leaves behind, and after
+#             is each node once it has run
+# Only the keys in @GOOD open a node, and it opens with all three.
+sub deploy {
+	my (%o) = @_;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local $ENV{GENESIS_DEPLOY_RC} = 0;
+	my $file = "$tmp/predeploy-" . int( rand(1e9) );
+	if ( $o{keys} ) {
+		open( my $fh, '>', $file ) or die;
+		print $fh join( "\n", @{ $o{keys} } );
+		close $fh;
+	}
+	local $ENV{GENESIS_PREDEPLOY_DATAFILE} = $file;
+
+	my %nodes = map { ( $_ => { state => $o{nodes}{$_}, progress => 0 } ) } keys %{ $o{nodes} };
+	my %good  = map { ( $_ => 1 ) } @GOOD;
+	my $seal_status = sub {
+		my ($ip) = @_;
+		my $n = $nodes{$ip};
+		return ( '', 7, '' ) if !$n || $n->{state} eq 'silent';
+		my %doc = (
+			type => 'shamir', initialized => JSON::PP::true, sealed => JSON::PP::true,
+			t => 3, n => 5, progress => $n->{progress}, recovery_seal => JSON::PP::false,
+			migration => JSON::PP::false, storage_type => 'raft',
+		);
+		@doc{qw/initialized t n/} = ( JSON::PP::false, 0, 0 ) if $n->{state} eq 'fresh';
+		@doc{qw/sealed cluster_name cluster_id/} = ( JSON::PP::false, 'vault-cluster-a', 'cluster-a' ) if $n->{state} eq 'open';
+		return ( JSON::PP->new->canonical->encode( \%doc ), 0, '' );
+	};
+	my ( @said, @addon_said, @argv );
+	my $answer = sub {
+		my ( $cmd, $opts ) = @_;
+		return $seal_status->($1) if $cmd =~ m{https://([\d.]+)/v1/sys/seal-status\b};
+		if ( $cmd =~ m{https://([\d.]+)/v1/sys/unseal\b} ) {
+			my $n = $nodes{$1};
+			return ( '', 7, '' ) if !$n || $n->{state} eq 'silent';
+			my $key = eval { JSON::PP::decode_json( $opts->{stdin} // '' )->{key} } // '';
+			return ( '{"errors":["Vault is not initialized"]}', 0, '' ) if $n->{state} eq 'fresh';
+			return ( '{"errors":["cipher: message authentication failed"]}', 0, '' ) unless $good{$key};
+			$n->{state} = 'open' if ++$n->{progress} >= 3;
+			$n->{progress} = 0 if $n->{state} eq 'open';
+			return $seal_status->($1);
+		}
+		if ( $cmd =~ m{https://([\d.]+)/v1/sys/health\b} ) {
+			my $n = $nodes{$1};
+			return ( '', 7, '' ) if !$n || $n->{state} ne 'open';
+			return ( '{"initialized":true,"sealed":false,"standby":false,"cluster_id":"cluster-a"}', 0, '' );
+		}
+		if ( $cmd =~ m{https://([\d.]+)/v1/sys/init\b} ) {
+			my $n = $nodes{$1};
+			return ( '', 7, '' ) if !$n || $n->{state} eq 'silent';
+			return ( sprintf( '{"initialized":%s}', $n->{state} eq 'fresh' ? 'false' : 'true' ), 0, '' );
+		}
+		if ( $cmd =~ /^safe -T lab-openbao vault status/ ) {
+			my ($first) = sort keys %nodes;
+			return ( '', 1, "!! Target 'lab-openbao' (from -T) not found in ~/.saferc\n" )
+				if exists( $o{target} ) && !$o{target} || !$first || $nodes{$first}{state} eq 'silent';
+			my $st = $nodes{$first}{state};
+			return $cmd =~ /json/
+				? ( sprintf( '{"initialized":%s,"sealed":%s}', $st eq 'fresh' ? 'false' : 'true', $st eq 'open' ? 'false' : 'true' ), 2, '' )
+				: ( sprintf( "Initialized        %s\nSealed             %s", $st eq 'fresh' ? 'false' : 'true', $st eq 'open' ? 'false' : 'true' ), 2, '' );
+		}
+		return ( '', 1, "!! unexpected command\n" );
+	};
+	my $runner = sub {
+		my $said = shift;
+		return sub {
+			my $opts = ref( $_[0] ) eq 'HASH' ? shift : {};
+			push @argv, @_;
+			return $answer->( join( ' ', @_ ), $opts );
+		};
+	};
+	local *Genesis::Hook::PostDeploy::Openbao::run   = $runner->();
+	local *Genesis::Hook::Addon::Openbao::Unseal::run = $runner->();
+	my $record = sub { my $to = shift; return sub { my $f = shift // ''; push @$to, @_ ? sprintf( $f, @_ ) : $f } };
+	local *Genesis::Hook::PostDeploy::Openbao::info   = $record->( \@said );
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = $record->( \@said );
+	local *Genesis::Hook::PostDeploy::Openbao::_ensure_target          = sub { };
+	local *Genesis::Hook::PostDeploy::Openbao::_setup_doomsday_approle = sub { };
+
+	my $bosh = FakeBosh->new( %{ $o{bosh} // { ips => [ sort keys %nodes ] } } );
+	my $env  = MockEnv->new( bosh => $bosh, holders => $o{holders} );
+	my $vault = $o{vault} // MockVault->new( data => { map { ( "key$_" => $GOOD[ $_ - 1 ] ) } 1 .. 3 } );
+	my $unseals = 0;
+	local *Genesis::Hook::Addon::Openbao::Unseal::init = sub {
+		my ( $class, %a ) = @_;
+		$unseals++;
+		return bless { env_obj => $env, vault_obj => $vault, seal_keys => $a{seal_keys}, allow_prompts => $a{allow_prompts} }, $class;
+	};
+	local *Genesis::Hook::Addon::Openbao::Unseal::env   = sub { $_[0]{env_obj} };
+	local *Genesis::Hook::Addon::Openbao::Unseal::vault = sub { $_[0]{vault_obj} };
+	local *Genesis::Hook::Addon::Openbao::Init::init = sub {
+		die "init must not run\n" unless $o{init};
+		$nodes{$_}{state} = $o{after}{$_} for keys %{ $o{after} // {} };
+		return FakeInit->new( %{ $o{init} } );
+	};
+
+	my $self = bless { kit => MockKit->new, env => $env, interactive => 0 }, 'Genesis::Hook::PostDeploy::Openbao';
+	my $rc = $self->perform;
+	my $text = join( "\n", @said );
+	return {
+		rc      => $rc,
+		text    => $text,
+		unseals => $unseals,
+		nodes   => { map { ( $_ => $nodes{$_}{state} ) } keys %nodes },
+		leaked  => scalar( grep { my $k = $_; index( $text, $k ) >= 0 || grep { index( $_, $k ) >= 0 } @argv } @GOOD, @OLD ),
+	};
+}
+
+my %SEALED = ( '10.0.20.5' => 'sealed', '10.0.20.6' => 'sealed', '10.0.20.7' => 'sealed' );
+my $BOTH   = MockVault->new( data => { map { ( "key$_" => $OLD[ $_ - 1 ] ) } 1 .. 3 }, handoff => 1 );
+
+subtest 'a deploy fails when a handoff record beside the plain copy leaves every node sealed' => sub {
+	my $r = deploy( nodes => {%SEALED}, vault => $BOTH );
+	ok( !$r->{rc}, 'fails, so the deploy exits non-zero' );
+	like( $r->{text}, qr/every node is sealed/, 'says every node is sealed' );
+	like( $r->{text}, qr/used no unseal key, because the deploying vault holds both/, 'says why the kit used no key' );
+	like( $r->{text}, qr{\Qsafe -T mgmt-vault move -d secret/lab/openbao/vault/seal/keys secret/lab/openbao/vault/seal/keys-retired\E},
+		'names the command that retires the plain copy' );
+	like( $r->{text}, qr{\Qsafe -T mgmt-vault move -d secret/lab/openbao/vault/seal/handoff secret/lab/openbao/vault/seal/handoff-retired\E},
+		'names the command that retires the handoff record' );
+	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal' );
+	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
+};
+
+subtest 'a deploy fails when the handed keys open no node' => sub {
+	my $r = deploy( nodes => {%SEALED}, keys => \@OLD );
+	ok( !$r->{rc}, 'fails' );
+	like( $r->{text}, qr/3 unseal keys that pre-deploy handed over, and no node opened/, 'says the keys it used opened nothing' );
+	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal' );
+	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
+};
+
+subtest 'a deploy fails when the deploying vault holds no keys' => sub {
+	my $r = deploy( nodes => {%SEALED}, vault => MockVault->new );
+	ok( !$r->{rc}, 'fails' );
+	like( $r->{text}, qr{used no unseal key, because the deploying vault holds none at /secret/lab/openbao/vault/seal/keys}, 'says where it looked' );
+	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal' );
+};
+
+subtest 'a deploy with good keys unseals every node and succeeds' => sub {
+	my $r = deploy( nodes => {%SEALED}, keys => \@GOOD );
+	ok( $r->{rc}, 'succeeds' );
+	is_deeply( [ sort values %{ $r->{nodes} } ], [qw/open open open/], 'every node is open' );
+	unlike( $r->{text}, qr/ERROR/, 'reports no error' );
+	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
+};
+
+subtest 'a deploy unseals nodes that the safe target cannot reach, and succeeds' => sub {
+	my $r = deploy( nodes => {%SEALED}, keys => \@GOOD, target => 0 );
+	ok( $r->{rc}, 'succeeds' );
+	is( $r->{unseals}, 1, 'runs the unseal once' );
+	is_deeply( [ sort values %{ $r->{nodes} } ], [qw/open open open/], 'every node is open' );
+};
+
+subtest 'a holder-mode deploy that leaves every node sealed still succeeds' => sub {
+	my $r = deploy( nodes => {%SEALED}, vault => MockVault->new( handoff => 1 ), holders => [ { name => 'a' } ] );
+	ok( $r->{rc}, 'succeeds, since the holders unseal it' );
+	unlike( $r->{text}, qr/ERROR/, 'reports no error' );
+	like( $r->{text}, qr/genesis do lab-openbao -- unseal/, 'keeps its existing message' );
+};
+
+subtest 'a partly sealed cluster does not fail the deploy' => sub {
+	my $r = deploy( nodes => { %SEALED, '10.0.20.5' => 'open' }, vault => $BOTH );
+	ok( $r->{rc}, 'succeeds, since followers may still be joining' );
+	unlike( $r->{text}, qr/every node is sealed/, 'does not say every node is sealed' );
+};
+
+subtest 'a sealed cluster with a silent node only warns' => sub {
+	my $r = deploy( nodes => { %SEALED, '10.0.20.7' => 'silent' }, vault => $BOTH );
+	ok( $r->{rc}, 'succeeds, since the silent node may be open' );
+	like( $r->{text}, qr/Could not tell whether every OpenBAO node is unsealed/, 'says it cannot tell' );
+	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal' );
+};
+
+subtest 'a sealed cluster that BOSH cannot list only warns' => sub {
+	my $r = deploy( nodes => {%SEALED}, vault => $BOTH, bosh => { fail => [ '', 1, "!! director unreachable\n" ] } );
+	ok( $r->{rc}, 'succeeds, since it cannot tell' );
+	like( $r->{text}, qr/Could not tell whether every OpenBAO node is unsealed/, 'says it cannot tell' );
+};
+
+subtest 'a sealed cluster that is the deploying vault is left to Genesis' => sub {
+	my $r = deploy( nodes => {%SEALED}, vault => MockVault->new( url => 'https://10.0.20.5' ) );
+	ok( $r->{rc}, 'succeeds, since Genesis core unseals its own secrets vault' );
+	like( $r->{text}, qr/deploying vault is this OpenBAO, so Genesis/, 'says Genesis unseals it' );
+	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal' );
+};
+
+subtest 'an init whose answer was lost fails the deploy without pointing at unseal' => sub {
+	my %fresh = map { ( $_ => 'fresh' ) } keys %SEALED;
+	my $r = deploy( nodes => \%fresh, target => 0, init => { rc => 0, initialized => 1, answer_lost => 1 },
+		after => { '10.0.20.5' => 'sealed' } );
+	ok( !$r->{rc}, 'fails' );
+	like( $r->{text}, qr/can never be unsealed/, 'says the cluster can never be unsealed' );
+	unlike( $r->{text}, qr/do unseal/, 'never points at unseal, which cannot help' );
+	is( $r->{unseals}, 0, 'tries no unseal' );
+};
+
+done_testing;

@@ -80,6 +80,10 @@ sub perform {
 	# learns of it from the exit code and not only from a line of output.
 	$self->_auto_init_if_needed() or return $self->done(0);
 
+	# So does an initialized cluster that the deploy leaves sealed on every
+	# node, outside holder mode.
+	$self->_check_sealed_end() or return $self->done(0);
+
 	# Setup doomsday approle if vault is initialized and unsealed
 	$self->_setup_doomsday_approle();
 
@@ -553,7 +557,7 @@ sub _auto_init_if_needed {
 		} else {
 			info("#Y{!} OpenBAO is initialized, but init reported a problem after that, as described above.");
 			# The recovery init printed is the only one; unseal cannot help.
-			return 1 if $init_hook->{answer_lost};
+			return 1 if $self->{init_answer_lost} = $init_hook->{answer_lost};
 		}
 
 		# Init keeps the shares it made in memory, and nothing reads them back
@@ -571,6 +575,141 @@ sub _auto_init_if_needed {
 	}
 	return 1;
 }
+# }}}
+
+# _check_sealed_end - fail a deploy that leaves every node sealed {{{
+# An initialized cluster whose every node is sealed serves nothing, though
+# BOSH deployed it. In holder mode the holders unseal it after the deploy,
+# so a sealed end is normal there, and this returns 1 at once. Otherwise,
+# when no unseal has run in this deploy, which happens when safe could not
+# reach the cluster, every node gets the pre-deploy keys first. When every
+# node still answers sealed, and one is initialized, this says why the kit
+# used no key, names the next step, and returns 0, which fails the deploy.
+#
+# Every other end returns 1, after a warning where one is due:
+#   - a node is unsealed, which may lead followers that are still joining;
+#   - no node is initialized, which _auto_init_if_needed has judged;
+#   - BOSH lists no nodes, or a node does not answer, so the kit cannot tell;
+#   - the deploying vault is this cluster, which Genesis core unseals in
+#     its own post-deploy step, before it runs this hook, on every build.
+sub _check_sealed_end {
+	my ($self) = @_;
+	return 1 if $self->_holder_mode;
+
+	my $state = $self->_cluster_seal_state;
+	if ($state && !$state->{unsealed} && !$state->{silent} && $state->{initialized}
+		&& !$self->{unseal_outcome} && !$self->{init_answer_lost}) {
+		info("");
+		info("Every OpenBAO node is #Y{sealed} - unsealing every node...");
+		$self->_unseal_all_nodes($self->_predeploy_seal_keys);
+		$state = $self->_cluster_seal_state;
+	}
+	return 1 if $state && $state->{unsealed};
+
+	my $name = $ENV{GENESIS_ENVIRONMENT};
+	unless ($state && !$state->{silent}) {
+		info("#Y{!} Could not tell whether every OpenBAO node is unsealed: BOSH listed no nodes, or a node did not answer.");
+		info("Check the nodes with #G{genesis %s do status}, and unseal a sealed one with #G{genesis %s do unseal}", $name, $name);
+		return 1;
+	}
+	return 1 unless $state->{initialized};
+
+	my $outcome = $self->{unseal_outcome} // {};
+	if (($outcome->{none} // '') eq 'deploying_vault_is_cluster') {
+		info("#Y{!} Every OpenBAO node is sealed. The deploying vault is this OpenBAO, so Genesis unseals it after the deploy, as reported above, and the kit takes no key from it.");
+		info("Unseal it with: #G{genesis %s do unseal}", $name);
+		return 1;
+	}
+
+	info("");
+	if ($self->{init_answer_lost}) {
+		info("#R{ERROR:} OpenBAO is deployed, but every node is sealed, and it can never be unsealed, because init's answer never reached the kit.");
+		info("Recreate it on fresh disks, as init described above.");
+		return 0;
+	}
+	info("#R{ERROR:} OpenBAO is deployed, but every node is sealed, so it cannot serve requests.");
+	info("The kit %s.", _no_key_reason($outcome));
+	if (($outcome->{none} // '') eq 'both_copies') {
+		info("Retire the earlier cluster's copy, keeping every version, with #G{%s} or #G{%s}.", @{ $outcome->{retire} });
+		info("Then unseal it with: #G{genesis %s do unseal}", $name);
+	} else {
+		info("Unseal it with: #G{genesis %s do unseal}", $name);
+	}
+	return 0;
+}
+
+# _no_key_reason - why the unseal opened no node, from its key_outcome {{{
+# Completes "The kit ...". Names paths and counts, and never a key.
+sub _no_key_reason {
+	my ($outcome) = @_;
+	my ($none, $path) = ($outcome->{none} // '', $outcome->{path} // 'vault/seal/keys');
+	my $failed = ($outcome->{failed} // '') eq 'denied' ? 'the vault denied the read' : 'the read did not finish';
+	return sprintf('gave every node the %d unseal keys that pre-deploy handed over, and no node opened with them', $outcome->{count} // 0)
+		if ($outcome->{source} // '') eq 'handed';
+	return sprintf('gave every node the %d unseal keys at %s, and no node opened with them', $outcome->{count} // 0, $path)
+		if ($outcome->{source} // '') eq 'backup';
+	return sprintf('used no unseal key, because the deploying vault holds both unseal keys at %s and a handoff record at %s. '.
+		'One of them belongs to an earlier cluster, and the kit cannot tell which', $path, $outcome->{handoff})
+		if $none eq 'both_copies';
+	return sprintf('used no unseal key, because it could not check for a handoff record at %s beside the unseal keys at %s, '.
+		'because %s', $outcome->{handoff}, $path,
+		($outcome->{failed} // '') eq 'denied' ? 'the vault denied the read' : 'the check did not finish')
+		if $none eq 'handoff_unchecked';
+	return 'used no unseal key, because it cannot tell whether the deploying vault is this OpenBAO, '.
+		'and it never takes a key from the cluster it unseals'
+		if $none eq 'cluster_unknown';
+	return sprintf('used no unseal key, because it could not read the unseal keys at %s, because %s', $path, $failed)
+		if $none eq 'unreadable';
+	return sprintf('used no unseal key, because the deploying vault holds none at %s', $path)
+		if $none eq 'absent';
+	return sprintf('used no unseal key, because the copy at %s holds no usable key', $path)
+		if $none eq 'unusable';
+	return 'used no unseal key, because it could not reach the deploying vault'
+		if $none eq 'no_vault';
+	return 'used no unseal key, as described above';
+}
+# }}}
+
+# _holder_mode - whether params.seal_holders is set, as init decides {{{
+sub _holder_mode {
+	my ($self) = @_;
+	return defined(scalar eval { $self->env->lookup('params.seal_holders', undef) }) ? 1 : 0;
+}
+# }}}
+
+# _cluster_seal_state - how many nodes are unsealed, initialized, and silent {{{
+# Asks each node BOSH lists for its own unauthenticated sys/seal-status.
+# Returns { unsealed, initialized, silent } as counts, where silent counts
+# a node with no IP or no answer, or undef when BOSH cannot list the nodes.
+sub _cluster_seal_state {
+	my ($self) = @_;
+	my $ips = $self->_node_ips or return undef;
+	my %count = (unsealed => 0, initialized => 0, silent => 0);
+	for my $ip (@$ips) {
+		my $status = $ip ? $self->_node_seal_status($ip) : undef;
+		unless ($status) {
+			$count{silent}++;
+			next;
+		}
+		$count{initialized}++ if $status->{initialized};
+		$count{unsealed}++ unless $status->{sealed};
+	}
+	return \%count;
+}
+
+# _node_seal_status - one node's sys/seal-status answer, or undef {{{
+sub _node_seal_status {
+	my ($self, $ip) = @_;
+	my @curl = ('curl', '-sk');
+	push @curl, split(' ', $ENV{CURLOPTS}) if $ENV{CURLOPTS};
+	push @curl, ('-m', $ENV{TIMEOUT} // 3, "https://$ip/v1/sys/seal-status");
+	my ($out, $rc) = run({ stderr => 0 }, @curl);
+	return undef unless $rc == 0 && $out;
+	my $answer = eval { JSON::PP::decode_json($out) };
+	return undef unless ref($answer) eq 'HASH' && exists($answer->{sealed}) && exists($answer->{initialized});
+	return $answer;
+}
+# }}}
 # }}}
 
 # _predeploy_seal_keys - the seal keys the pre-deploy hook saved {{{
@@ -594,11 +733,16 @@ sub _predeploy_seal_keys {
 # through BOSH and unseals each one through its own API, using the keys
 # handed in here when there are any. Failure is reported, never fatal.
 # Returns 1 when every node ends up unsealed, else 0.
+#
+# What the addon found out about the keys, its key_outcome, is kept as
+# unseal_outcome for _check_sealed_end, which also reads it as the sign that
+# this deploy has tried an unseal.
 sub _unseal_all_nodes {
 	my ($self, $keys) = @_;
+	my $unseal_hook;
 	my $ok = eval {
 		require $self->{kit}->path('hooks/addon-unseal~u.pm');
-		my $unseal_hook = Genesis::Hook::Addon::Openbao::Unseal->init(
+		$unseal_hook = Genesis::Hook::Addon::Openbao::Unseal->init(
 			kit => $self->{kit},
 			env => $self->{env},
 			script => 'unseal',
@@ -608,6 +752,8 @@ sub _unseal_all_nodes {
 		);
 		$unseal_hook->perform();
 	};
+	$self->{unseal_outcome} = (ref($unseal_hook) && ref($unseal_hook->{key_outcome}) eq 'HASH')
+		? $unseal_hook->{key_outcome} : {};
 	if ($@) {
 		info("#Y{WARNING:} Could not verify the remaining OpenBAO nodes: $@");
 		info("You can unseal them with: #G{genesis do $ENV{GENESIS_ENVIRONMENT} -- unseal}");
