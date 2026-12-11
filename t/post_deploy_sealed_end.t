@@ -104,7 +104,8 @@ package main;
 #   bosh      FakeBosh options, which default to listing every node
 #   target    whether the env's safe target answers, by default yes
 #   init      the init addon's rc and the fields it leaves behind, and after
-#             is each node once it has run
+#             is each node once it has run, and bosh_after the FakeBosh
+#             options from then on
 # Only the keys in @GOOD open a node, and it opens with all three.
 sub deploy {
 	my (%o) = @_;
@@ -224,6 +225,7 @@ sub deploy {
 	local *Genesis::Hook::Addon::Openbao::Init::init = sub {
 		die "init must not run\n" unless $o{init};
 		$nodes{$_}{state} = $o{after}{$_} for keys %{ $o{after} // {} };
+		$bosh->{$_} = $o{bosh_after}{$_} for keys %{ $o{bosh_after} // {} };
 		return FakeInit->new( %{ $o{init} } );
 	};
 
@@ -381,6 +383,31 @@ subtest 'an init whose answer was lost fails the deploy without pointing at unse
 	unlike( $r->{text}, qr/do unseal/, 'never points at unseal, which cannot help' );
 	is( $r->{unseals}, 0, 'tries no unseal' );
 };
+
+# A lost init answer is known the moment init returns, so no later probe
+# of the nodes, and no override, can change the verdict.
+my %FRESH = map { ( $_ => 'fresh' ) } keys %SEALED;
+my %LOST  = ( nodes => {%FRESH}, target => 0, init => { rc => 0, initialized => 1, answer_lost => 1 } );
+for my $case (
+	[ 'a node is silent after init', after => { '10.0.20.5' => 'sealed', '10.0.20.6' => 'sealed', '10.0.20.7' => 'silent' } ],
+	[ 'BOSH cannot list the nodes after init', after => { '10.0.20.5' => 'sealed' },
+		bosh_after => { fail => [ '', 1, "!! director unreachable\n" ] } ],
+	[ 'the cluster is in holder mode', after => { '10.0.20.5' => 'sealed' }, holders => [ { name => 'a' } ],
+		vault => MockVault->new( handoff => 1 ) ],
+	[ 'OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY is set', after => { '10.0.20.5' => 'sealed' }, env => 'OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY' ],
+) {
+	my ( $label, %o ) = @$case;
+	subtest "an init whose answer was lost fails the deploy when $label" => sub {
+		local $ENV{ $o{env} } = 'yes' if $o{env};
+		my $r = deploy( %LOST, %o );
+		ok( !$r->{rc}, 'fails' );
+		like( $r->{text}, qr/can never be unsealed/, 'says the cluster can never be unsealed' );
+		like( $r->{text}, qr/Recreate it on fresh disks/, 'points at init\'s recovery' );
+		unlike( $r->{text}, qr/do unseal/, 'never points at unseal, which cannot help' );
+		unlike( $r->{text}, qr/Could not tell/, 'does not say it could not tell' );
+		is( $r->{unseals}, 0, 'tries no unseal' );
+	};
+}
 
 subtest 'a cluster that no node reports initialized is left to the init check' => sub {
 	my %fresh = map { ( $_ => 'fresh' ) } keys %SEALED;

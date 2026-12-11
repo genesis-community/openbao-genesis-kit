@@ -494,8 +494,9 @@ sub _cluster_fresh {
 # }}}
 
 # _auto_init_if_needed - initialize a new cluster after its first deploy {{{
-# Returns false only when the cluster is fresh and still uninitialized
-# after this, which fails the deploy. Every other outcome, including one
+# Returns false when the cluster is fresh and still uninitialized after
+# this, or when init's answer was lost, so that nothing can ever unseal
+# the cluster. Either fails the deploy. Every other outcome, including one
 # it cannot see into, returns true, after a warning where one is due.
 sub _auto_init_if_needed {
 	my ($self) = @_;
@@ -552,12 +553,20 @@ sub _auto_init_if_needed {
 			return 1;
 		}
 
+		# A lost answer took the only copy of the shares with it, so the
+		# cluster is dead whatever its nodes answer later, and no override
+		# changes that. The recovery init printed is the only one, and
+		# unseal cannot help.
+		if (!$init_rc && $init_hook->{answer_lost}) {
+			info("#R{ERROR:} OpenBAO is initialized, but it can never be unsealed, because init's answer never reached the kit.");
+			info("Recreate it on fresh disks, as init described above.");
+			return 0;
+		}
+
 		if ($init_rc) {
 			info("#G{#@{+} OpenBAO initialized successfully!}");
 		} else {
 			info("#Y{!} OpenBAO is initialized, but init reported a problem after that, as described above.");
-			# The recovery init printed is the only one; unseal cannot help.
-			return 1 if $self->{init_answer_lost} = $init_hook->{answer_lost};
 		}
 
 		# Init keeps the shares it made in memory, and nothing reads them back
@@ -593,15 +602,16 @@ sub _auto_init_if_needed {
 #   - the deploying vault is this cluster, which Genesis core unseals in
 #     its own post-deploy step, before it runs this hook, on every build;
 #   - the operator set OPENBAO_DEPLOY_SEALED, for a site whose keys are
-#     unsealed by hand outside holder mode. A cluster whose init answer was
-#     lost still fails, since nothing can ever unseal it.
+#     unsealed by hand outside holder mode.
+#
+# A cluster whose init answer was lost never reaches this check, because
+# _auto_init_if_needed has already failed the deploy.
 sub _check_sealed_end {
 	my ($self) = @_;
 	return 1 if $self->_holder_mode;
 
 	my $state = $self->_cluster_seal_state;
-	if ($state && !$state->{unsealed} && $state->{initialized}
-		&& !$self->{unseal_outcome} && !$self->{init_answer_lost}) {
+	if ($state && !$state->{unsealed} && $state->{initialized} && !$self->{unseal_outcome}) {
 		info("");
 		info("Every OpenBAO node is #Y{sealed} - unsealing every node...");
 		$self->_unseal_all_nodes($self->_predeploy_seal_keys);
@@ -625,11 +635,6 @@ sub _check_sealed_end {
 	}
 
 	info("");
-	if ($self->{init_answer_lost}) {
-		info("#R{ERROR:} OpenBAO is deployed, but every node is sealed, and it can never be unsealed, because init's answer never reached the kit.");
-		info("Recreate it on fresh disks, as init described above.");
-		return 0;
-	}
 	my $let_through = _sealed_end_allowed();
 	info("%s OpenBAO is deployed, but every node is sealed, so it cannot serve requests.",
 		$let_through ? '#Y{!}' : '#R{ERROR:}');
