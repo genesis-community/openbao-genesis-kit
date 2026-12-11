@@ -239,7 +239,7 @@ sub _node_sealed {
 	my $timeout   = $ENV{TIMEOUT}  // 5;
 
 	my ($out, $rc) = run({ stderr => 0 },
-		"curl -Lsk $curl_opts -m$timeout https://$ip/v1/sys/seal-status"
+		"curl -Lsk $curl_opts -m$timeout " . Genesis::Hook::Openbao::SealCustody::node_url($ip) . "/v1/sys/seal-status"
 	);
 	return undef unless $rc == 0 && $out;
 
@@ -331,7 +331,7 @@ sub _unseal_request {
 
 	my @curl_args = ('curl', '-Lsk');
 	push @curl_args, split(' ', $curl_opts) if $curl_opts;
-	push @curl_args, ('-m', $timeout, '-X', 'PUT', '--data-binary', '@-', "https://$ip/v1/sys/unseal");
+	push @curl_args, ('-m', $timeout, '-X', 'PUT', '--data-binary', '@-', Genesis::Hook::Openbao::SealCustody::node_url($ip) . '/v1/sys/unseal');
 
 	my ($out, $rc) = run({ stdin => $body, stderr => 0 }, @curl_args);
 	return undef unless $rc == 0 && $out;
@@ -383,7 +383,7 @@ sub _seal_status {
 	my $curl_opts = $ENV{CURLOPTS} // '';
 	my $timeout   = $ENV{TIMEOUT}  // 5;
 	my ($out, $rc) = run({ stderr => 0 },
-		"curl -Lsk $curl_opts -m$timeout https://$ip/v1/sys/seal-status"
+		"curl -Lsk $curl_opts -m$timeout " . Genesis::Hook::Openbao::SealCustody::node_url($ip) . "/v1/sys/seal-status"
 	);
 	return undef unless $rc == 0 && $out;
 	my $status = eval { JSON::PP::decode_json($out) };

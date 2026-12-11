@@ -151,10 +151,14 @@ sub deploy {
 		return JSON::PP->new->canonical->encode( \%doc );
 	};
 	my ( @said, @addon_said, @argv );
+	# A node is named by its IPv4 address, or by its IPv6 address in the
+	# brackets a URL needs. curl rejects an IPv6 address without them, so
+	# such a request gets no answer here.
+	my $NODE = qr{(?|\[([0-9a-f:]+)\]|([\d.]+))};
 	my $answer = sub {
 		my ( $cmd, $opts ) = @_;
-		return $seal_status->($1) if $cmd =~ m{https://([\d.]+)/v1/sys/seal-status\b};
-		if ( $cmd =~ m{https://([\d.]+)/v1/sys/unseal\b} ) {
+		return $seal_status->($1) if $cmd =~ m{https://$NODE/v1/sys/seal-status\b};
+		if ( $cmd =~ m{https://$NODE/v1/sys/unseal\b} ) {
 			my $n = $nodes{$1};
 			return ( '', 7, '' ) if !$n || $n->{state} eq 'silent';
 			return ( '{"errors":["no healthy upstream"]}', 0, '' ) if $n->{state} eq 'errors';
@@ -171,13 +175,13 @@ sub deploy {
 		if ( $cmd =~ m{https://10\.99\.0\.10:8200/v1/sys/health\b} ) {
 			return ( $health->( 'open', 'cluster-mgmt' ), 0, '' );
 		}
-		if ( $cmd =~ m{https://([\d.]+)/v1/sys/health\b} ) {
+		if ( $cmd =~ m{https://$NODE/v1/sys/health\b} ) {
 			my $n = $nodes{$1};
 			return ( '', 7, '' ) if !$n || $n->{state} eq 'silent';
 			return ( '{"errors":["no healthy upstream"]}', 0, '' ) if $n->{state} eq 'errors';
 			return ( $health->( $n->{state}, 'cluster-a' ), 0, '' );
 		}
-		if ( $cmd =~ m{https://([\d.]+)/v1/sys/init\b} ) {
+		if ( $cmd =~ m{https://$NODE/v1/sys/init\b} ) {
 			my $n = $nodes{$1};
 			return ( '', 7, '' ) if !$n || $n->{state} eq 'silent';
 			return ( '{"errors":["no healthy upstream"]}', 0, '' ) if $n->{state} eq 'errors';
@@ -369,6 +373,22 @@ subtest 'a holder-mode deploy that leaves every node sealed still succeeds' => s
 	ok( $r->{rc}, 'succeeds, since the holders unseal it' );
 	unlike( $r->{text}, qr/ERROR/, 'reports no error' );
 	like( $r->{text}, qr/genesis do lab-openbao -- unseal/, 'keeps its existing message' );
+};
+
+my %SEALED6 = ( 'fd00:20::5' => 'sealed', 'fd00:20::6' => 'sealed', 'fd00:20::7' => 'sealed' );
+
+subtest 'a sealed cluster on IPv6 addresses fails the deploy' => sub {
+	my $r = deploy( nodes => {%SEALED6}, vault => MockVault->new );
+	ok( !$r->{rc}, 'fails' );
+	like( $r->{text}, qr/every node is sealed/, 'says every node is sealed' );
+	unlike( $r->{text}, qr/Could not tell/, 'does not count the nodes as silent' );
+};
+
+subtest 'a deploy with good keys unseals every node on IPv6 addresses' => sub {
+	my $r = deploy( nodes => {%SEALED6}, keys => \@GOOD, target => 0 );
+	ok( $r->{rc}, 'succeeds' );
+	is_deeply( [ sort values %{ $r->{nodes} } ], [qw/open open open/], 'every node is open' );
+	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
 };
 
 subtest 'a partly sealed cluster does not fail the deploy' => sub {

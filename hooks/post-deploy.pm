@@ -443,7 +443,7 @@ sub _ensure_target {
 		my $fallback = eval { $self->env->vault->name };
 		foreach my $ip (@ips) {
 			my ($target_rc, $current) = Genesis::Hook::Openbao::SealCustody::name_target(
-				sub { run(@_) }, $ENV{GENESIS_ENVIRONMENT}, "https://$ip", $fallback
+				sub { run(@_) }, $ENV{GENESIS_ENVIRONMENT}, Genesis::Hook::Openbao::SealCustody::node_url($ip), $fallback
 			);
 			next unless $target_rc == 0;
 			info("#Y{!} Could not make the deploying vault safe's current target again. Run #G{safe target %s} before the next genesis command.", $fallback // '<deploying vault>')
@@ -460,7 +460,7 @@ sub _node_initialized {
 	my ($self, $ip) = @_;
 	my @curl = ('curl', '-sk');
 	push @curl, split(' ', $ENV{CURLOPTS}) if $ENV{CURLOPTS};
-	push @curl, ('-m', $ENV{TIMEOUT} // 3, "https://$ip/v1/sys/init");
+	push @curl, ('-m', $ENV{TIMEOUT} // 3, Genesis::Hook::Openbao::SealCustody::node_url($ip) . '/v1/sys/init');
 	my ($out, $rc) = run({ stderr => 0 }, @curl);
 	return undef unless $rc == 0 && $out;
 	my $answer = eval { JSON::PP::decode_json($out) };
@@ -737,7 +737,7 @@ sub _node_seal_status {
 	my ($self, $ip) = @_;
 	my @curl = ('curl', '-sk');
 	push @curl, split(' ', $ENV{CURLOPTS}) if $ENV{CURLOPTS};
-	push @curl, ('-m', $ENV{TIMEOUT} // 3, "https://$ip/v1/sys/seal-status");
+	push @curl, ('-m', $ENV{TIMEOUT} // 3, Genesis::Hook::Openbao::SealCustody::node_url($ip) . '/v1/sys/seal-status');
 	my ($out, $rc) = run({ stderr => 0 }, @curl);
 	return undef unless $rc == 0 && $out;
 	my $answer = eval { JSON::PP::decode_json($out) };

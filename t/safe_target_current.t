@@ -152,6 +152,11 @@ subtest 'post-deploy finds the nodes through the env BOSH connection' => sub {
 	is( $r->{state}{targets}{'lab-openbao'}, 'https://10.0.20.5', 'names the cluster' );
 };
 
+subtest 'post-deploy brackets an IPv6 node address in the target URL' => sub {
+	my $r = ensure_target( bosh => { ips => ['fd00:20::5'] } );
+	is( $r->{state}{targets}{'lab-openbao'}, 'https://[fd00:20::5]', 'points the alias at the bracketed node address' );
+};
+
 subtest 'post-deploy names nothing when BOSH cannot list the nodes' => sub {
 	my $r = ensure_target( bosh => { fail => [ FakeBosh::unknown_alias_json('ocfp-lab-mgmt'), 1, '' ] } );
 	ok( !exists $r->{state}{targets}{'lab-openbao'}, 'names no target' );
