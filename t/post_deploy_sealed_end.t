@@ -213,11 +213,13 @@ subtest 'a deploy fails when a handoff record beside the plain copy leaves every
 	ok( !$r->{rc}, 'fails, so the deploy exits non-zero' );
 	like( $r->{text}, qr/every node is sealed/, 'says every node is sealed' );
 	like( $r->{text}, qr/used no unseal key, because the deploying vault holds both/, 'says why the kit used no key' );
-	like( $r->{text}, qr{\Qsafe -T mgmt-vault move -d secret/lab/openbao/vault/seal/keys secret/lab/openbao/vault/seal/keys-retired\E},
-		'names the command that retires the plain copy' );
-	like( $r->{text}, qr{\Qsafe -T mgmt-vault move -d secret/lab/openbao/vault/seal/handoff secret/lab/openbao/vault/seal/handoff-retired\E},
-		'names the command that retires the handoff record' );
-	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal' );
+	my ($end) = $r->{text} =~ /(OpenBAO is deployed, but every node is sealed.*)/s;
+	like( $end // '', qr{\Qsafe -T mgmt-vault move -d secret/lab/openbao/vault/seal/keys secret/lab/openbao/vault/seal/keys-retired\E},
+		'names, with the error, the command that retires the plain copy' );
+	like( $end // '', qr{\Qsafe -T mgmt-vault move -d secret/lab/openbao/vault/seal/handoff secret/lab/openbao/vault/seal/handoff-retired\E},
+		'names, with the error, the command that retires the handoff record' );
+	like( $end // '', qr/Then unseal it with: \S*genesis lab-openbao do unseal/, 'then names genesis <env> do unseal' );
+	is( $r->{unseals}, 1, 'tries the unseal once' );
 	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
 };
 
@@ -254,6 +256,7 @@ subtest 'a deploy fails when the handed keys open no node' => sub {
 	my $r = deploy( nodes => {%SEALED}, keys => \@OLD );
 	ok( !$r->{rc}, 'fails' );
 	like( $r->{text}, qr/3 unseal keys that pre-deploy handed over, and no node opened/, 'says the keys it used opened nothing' );
+	is( $r->{unseals}, 1, 'tries the unseal once' );
 	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal' );
 	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
 };
@@ -321,6 +324,35 @@ subtest 'an init whose answer was lost fails the deploy without pointing at unse
 	like( $r->{text}, qr/can never be unsealed/, 'says the cluster can never be unsealed' );
 	unlike( $r->{text}, qr/do unseal/, 'never points at unseal, which cannot help' );
 	is( $r->{unseals}, 0, 'tries no unseal' );
+};
+
+subtest 'a cluster that no node reports initialized is left to the init check' => sub {
+	my %fresh = map { ( $_ => 'fresh' ) } keys %SEALED;
+	my $r = deploy( nodes => \%fresh, target => 0, init => { rc => 1, initialized => 1 } );
+	ok( $r->{rc}, 'succeeds, since auto-init judges an uninitialized cluster' );
+	unlike( $r->{text}, qr/every node is sealed/, 'does not say every node is sealed' );
+};
+
+subtest 'the sealed end says why for every key outcome, naming no key' => sub {
+	my $keys    = '/secret/lab/openbao/vault/seal/keys';
+	my $handoff = '/secret/lab/openbao/vault/seal/handoff';
+	my $why     = \&Genesis::Hook::PostDeploy::Openbao::_no_key_reason;
+	like( $why->( { source => 'handed', count => 3 } ), qr/^gave every node the 3 unseal keys that pre-deploy handed over, and no node opened/, 'handed keys' );
+	like( $why->( { source => 'backup', count => 2, path => $keys } ), qr/^gave every node the 2 unseal keys at \Q$keys\E, and no node opened/, 'backup keys' );
+	like( $why->( { none => 'both_copies', path => $keys, handoff => $handoff } ),
+		qr/^used no unseal key, because the deploying vault holds both unseal keys at \Q$keys\E and a handoff record at \Q$handoff\E/, 'both copies' );
+	like( $why->( { none => 'handoff_unchecked', path => $keys, handoff => $handoff, failed => 'denied' } ),
+		qr/could not check for a handoff record at \Q$handoff\E beside the unseal keys at \Q$keys\E, because the vault denied the read$/, 'handoff check denied' );
+	like( $why->( { none => 'handoff_unchecked', path => $keys, handoff => $handoff, failed => 'failed' } ),
+		qr/because the check did not finish$/, 'handoff check unfinished' );
+	like( $why->( { none => 'cluster_unknown' } ), qr/cannot tell whether the deploying vault is this OpenBAO/, 'cluster unknown' );
+	like( $why->( { none => 'unreadable', path => $keys, failed => 'denied' } ),
+		qr/could not read the unseal keys at \Q$keys\E, because the vault denied the read$/, 'read denied' );
+	like( $why->( { none => 'unreadable', path => $keys, failed => 'failed' } ), qr/because the read did not finish$/, 'read unfinished' );
+	like( $why->( { none => 'absent', path => $keys } ), qr/the deploying vault holds none at \Q$keys\E$/, 'absent' );
+	like( $why->( { none => 'unusable', path => $keys } ), qr/the copy at \Q$keys\E holds no usable key$/, 'unusable' );
+	like( $why->( { none => 'no_vault' } ), qr/could not reach the deploying vault$/, 'no deploying vault' );
+	like( $why->( {} ), qr/^used no unseal key, as described above$/, 'anything else' );
 };
 
 done_testing;
