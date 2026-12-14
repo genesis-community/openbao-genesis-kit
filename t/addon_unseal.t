@@ -658,6 +658,75 @@ subtest '_submit_keys_to_node keeps a round when no answer named one' => sub {
 	is( $node->{progress}, 1, 'keeps the other round' );
 };
 
+subtest '_submit_keys_to_node keeps a round started after its last key' => sub {
+	# The kit's two keys go into its round, and before the closing status
+	# read another holder replaces that round with one of their own.
+	my $swapped = 0;
+	my ( $node, $calls ) = one_node(
+		on_key => sub {
+			my ( $n, $status ) = @_;
+			@$n{qw(progress nonce)} = ( $n->{progress} + 1, 'the-kits-round' );
+			return $status->();
+		},
+		on_status => sub {
+			my ( $n, $status ) = @_;
+			@$n{qw(progress nonce)} = ( 1, 'another-holders-round' ) if $n->{keys} == 2 && !$swapped++;
+			return $status->();
+		},
+	);
+	my $self = build_self();
+
+	is( $self->_submit_keys_to_node( '10.0.20.5', [ @GOOD[ 0, 1 ] ] ), 0, 'reports failure' );
+	is( $node->{resets}, 0, 'sends no reset' );
+	is( $node->{nonce}, 'another-holders-round', 'keeps the other round' );
+};
+
+subtest '_reset_unseal_round sends no reset to a node that says it is unsealed' => sub {
+	my ($seen) = seal_status_stub( { sealed => JSON::PP::false, t => 3, progress => 2 } );
+	my $self = build_self();
+
+	is( $self->_reset_unseal_round('10.0.20.5'), 0, 'reports nothing discarded' );
+	is( $seen->{resets}, 0, 'sends no reset' );
+};
+
+for my $case (
+	[ 'times out',              sub { return ( '', 28 ) } ],
+	[ 'answers with no JSON',   sub { return ( '<html>resetbodytext</html>', 0 ) } ],
+) {
+	my ( $how, $answer ) = @$case;
+	subtest "_submit_keys_to_node still tries its keys when the reset $how" => sub {
+		my @said;
+		no strict 'refs';
+		no warnings 'redefine', 'once';
+		local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
+		my ( $node, $calls ) = one_node(
+			progress => 2,
+			nonce    => 'a-leftover-round',
+			on_reset => $answer,
+			on_key   => sub { return ( '{"errors":["invalid key"]}', 0 ) },
+		);
+		my $self = build_self();
+
+		is( eval { $self->_submit_keys_to_node( '10.0.20.5', [@GOOD] ) }, 0, 'reports failure without dying' );
+		is( $node->{keys}, 3, 'still submits every key' );
+		ok( ( grep {/could not discard/} @said ), 'says the round could not be discarded' );
+		is( scalar( grep {/resetbodytext|html/} @said ), 0, 'prints nothing from the answer' );
+		is( leaked( $calls, \@said, @GOOD ), 0, 'no key reaches argv, a reset body, or the output' );
+	};
+}
+
+subtest '_submit_keys_to_node still tries its keys when the seal status cannot be read' => sub {
+	my ( $node, $calls ) = one_node(
+		on_status => sub { return ( '', 7 ) },
+		on_key    => sub { return ( '{"errors":["invalid key"]}', 0 ) },
+	);
+	my $self = build_self();
+
+	is( $self->_submit_keys_to_node( '10.0.20.5', [@GOOD] ), 0, 'reports failure' );
+	is( $node->{keys}, 3, 'still submits every key' );
+	is( resets_sent($calls), 0, 'sends no reset' );
+};
+
 # --- _manual_unseal_node ---------------------------------------------------------
 
 subtest '_manual_unseal_node prompts and submits keys to the node itself' => sub {
