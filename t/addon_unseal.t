@@ -1249,6 +1249,52 @@ subtest 'perform adds up single shares typed in separate runs' => sub {
 	is( leaked( $calls, \@said, map {"holderunsealshare$_"} 1 .. 3 ), 0, 'no share reaches argv or the output' );
 };
 
+# typed_run - one prompting perform() over the cluster, where each node's
+# prompt takes the typed keys and then an empty line
+sub typed_run {
+	my ( $nodes_spec, $typed, %o ) = @_;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	my @ips = sort keys %$nodes_spec;
+	local *Genesis::Hook::Addon::Openbao::Unseal::read_json_from = sub {
+		return ( { Tables => [ { Rows => [ map { { ips => $_ } } @ips ] } ] }, 0 );
+	};
+	my ( @said, @queue );
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub {
+		my $f = shift // '';
+		push @said, @_ ? sprintf( $f, @_ ) : $f;
+		@queue = ( @$typed, '' ) if $said[-1] =~ /Enter the unseal keys/;
+	};
+	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub { shift(@queue) // '' };
+	stub_pause();
+	my ( $nodes, $calls ) = $o{one_node} ? one_node( %{ $o{one_node} } ) : raft_cluster(%$nodes_spec);
+	my $self = build_self( vault => MockVault->new( data => {} ) );
+	$self->{allow_prompts} = 1;
+	return { result => $self->perform, said => \@said, nodes => $nodes };
+}
+
+subtest 'perform reports a kept round as still sealed, not failed' => sub {
+	my $r = typed_run( { map { ( $_ => { leader => 1 } ) } @THREE }, ['holderunsealshare1'] );
+	my ($from) = grep { $r->{said}[$_] =~ /Unseal summary/ } 0 .. $#{ $r->{said} };
+	my @summary = @{ $r->{said} }[ $from + 1 .. $#{ $r->{said} } ];
+	is( $r->{result}, 0, 'still reports the cluster sealed' );
+	is( scalar( grep {/node \d+ \S+: still sealed, 2 more keys open it/} @summary ), 3, 'says each node is still sealed and how many more keys open it' );
+	is( scalar( grep {/fail/i} @summary ), 0, 'never says failed' );
+	ok( ( grep {/3 of 3 node\(s\) remain sealed/} @summary ), 'the closing line still says the nodes remain sealed' );
+};
+
+subtest 'perform says one more key when a kept round needs one' => sub {
+	my $r = typed_run( { '10.0.20.5' => { leader => 1 } }, [ 'holderunsealshare1', 'holderunsealshare2' ] );
+	ok( ( grep {/node 0 \S+: still sealed, 1 more key opens it/} @{ $r->{said} } ), 'says one more key opens it' );
+};
+
+subtest 'perform still reports a node whose typed key was rejected as failed' => sub {
+	my $r = typed_run( { '10.0.20.5' => {} }, ['typedunsealkey1'],
+		one_node => { progress => 1, nonce => 'a-holders-round', on_key => sub { return ( '{"errors":["invalid key"]}', 0 ) } } );
+	ok( ( grep {/node 0 \S+: failed to unseal/} @{ $r->{said} } ), 'says the node failed to unseal' );
+	ok( !( grep {/more keys? opens? it/ && /still sealed/} @{ $r->{said} } ), 'does not call it a kept round' );
+};
+
 subtest 'perform falls back to the single-target path when BOSH discovery fails' => sub {
 	no strict 'refs';
 	no warnings 'redefine', 'once';

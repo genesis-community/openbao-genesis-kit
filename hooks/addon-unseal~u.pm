@@ -77,7 +77,7 @@ sub perform {
 
 	info("");
 	info("Unseal summary:");
-	info("  " . ($_->{unsealed} ? '#G{+}' : '#R{x}') . " node $_->{index} $_->{short_ip}: $_->{message}")
+	info("  " . ($_->{unsealed} ? '#G{+}' : $_->{kept} ? '#Y{!}' : '#R{x}') . " node $_->{index} $_->{short_ip}: $_->{message}")
 		for @results;
 
 	# With standby reads forwarded, nothing authenticated works until the
@@ -162,6 +162,12 @@ sub _unseal_node {
 	if ($self->_manual_unseal_node($env, $ip)) {
 		info("  #G{+} node $index ($short): unsealed (manual)");
 		return { index => $index, ip => $ip, short_ip => $short, unsealed => 1, message => 'unsealed manually' };
+	}
+
+	if (my $more = delete $self->{kept_round}{$ip}) {
+		my $message = sprintf('still sealed, %d more %s it', $more, $more == 1 ? 'key opens' : 'keys open');
+		info("  #Y{!} node $index ($short): $message");
+		return { index => $index, ip => $ip, short_ip => $short, unsealed => 0, kept => 1, message => $message };
 	}
 
 	info("  #R{x} node $index ($short): failed to unseal");
@@ -435,9 +441,12 @@ sub _unseal_request {
 # still there the prompt says it holds keys this run sent. The prompt asks
 # for the keys a typed round still needs, and for the whole threshold when
 # there is no round, its progress is unknown, or it holds the kit's own
-# keys, which may fail it when it fills. A typed key that
-# fills a round the node then discards is not blamed, and the prompt says
-# every holder must enter a share again. Returns 1 when the node ends up
+# keys, which may fail it when it fills. A typed key that fills a round
+# the node then discards is not blamed, and the prompt says every holder
+# must enter a share again. When the operator stops short of a typed
+# round's threshold, with every key accepted, the round is kept on purpose,
+# and kept_round tells _unseal_node how many more keys open the node, so
+# the summary does not call it a failure. Returns 1 when the node ends up
 # unsealed.
 sub _manual_unseal_node {
 	my ($self, $env, $ip) = @_;
@@ -452,26 +461,33 @@ sub _manual_unseal_node {
 	my $threshold = _whole($status->{t}) || 3;
 	my $held      = _whole($status->{progress});
 	my $needed    = $threshold;
+	my $kit_held  = 0;
 	if ($status->{sealed} && $held) {
 		my $after = "Keys typed here add to that round, so if one of those keys is stale the round fails when it fills, and a full threshold is needed after that.";
 		if (defined($kit_round) && length($kit_round) && ($status->{nonce} // '') eq $kit_round) {
 			info("  #Y{!} The node at %s holds %d of %d keys this run sent, which did not open it and which the kit could not discard. %s", $ip, $held, $threshold, $after);
+			$kit_held = 1;
 		} elsif (defined($kit_round) && !length($kit_round)) {
 			info("  #Y{!} The node at %s holds %d of %d keys, and the round may hold keys this run sent, which did not open it. %s", $ip, $held, $threshold, $after);
+			$kit_held = 1;
 		} else {
 			info("  The node at %s holds %d of %d keys from an earlier entry, and the keys typed here add to them.", $ip, $held, $threshold);
 			$needed = $threshold - $held . ' more' if $held < $threshold;
 		}
 	}
 	info("  Enter the unseal keys for the node at %s (%s needed, input is hidden):", $ip, $needed);
-	my $attempts = 0;
+	my ($attempts, $stopped, $refused) = (0, 0, 0);
 	my $progress = $status->{sealed} ? $held // 0 : 0;
 	while ($attempts < $threshold + 2) {
 		my $key = prompt_for_password("  Key: ");
-		last if !defined($key) || $key eq '';
+		if (!defined($key) || $key eq '') {
+			$stopped = 1;
+			last;
+		}
 		$attempts++;
 		my $answer = $self->_unseal_request($ip, $key);
 		if (!$answer) {
+			$refused++;
 			# A key that fills the round makes the node combine it, and a
 			# round that fails is gone, whichever of its keys was wrong.
 			my $now = $progress && $progress == $threshold - 1 ? $self->_seal_status($ip) : undef;
@@ -492,8 +508,11 @@ sub _manual_unseal_node {
 	return 0 unless ref($final) eq 'HASH' && exists $final->{sealed};
 	return 1 unless $final->{sealed};
 	my $kept = _whole($final->{progress});
-	info("  The node at %s keeps %d of %d keys, so %d more open it.", $ip, $kept, $threshold, $threshold - $kept)
-		if $kept && $kept < $threshold;
+	return 0 unless $kept && $kept < $threshold;
+	info("  The node at %s keeps %d of %d keys, so %d more open it.", $ip, $kept, $threshold, $threshold - $kept);
+	# The operator stopped short on purpose, so the round is kept and not a
+	# failure, unless a key was refused or the round holds the kit's keys.
+	$self->{kept_round}{$ip} = $threshold - $kept if $stopped && !$refused && !$kit_held;
 	return 0;
 }
 # }}}
