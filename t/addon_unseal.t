@@ -905,6 +905,28 @@ subtest '_manual_unseal_node blames no round when a lost answer leaves it in pla
 	ok( !( grep {/discarded the round/} @said ), 'does not say the round is gone' );
 };
 
+# prompt_line - the line that asks for keys, for a node whose seal-status
+# says the given progress, when the operator enters nothing
+sub prompt_line {
+	my (%status) = @_;
+	my @said;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
+	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub {''};
+	seal_status_stub( { sealed => JSON::PP::true, t => 3, %status } );
+	my $self = build_self();
+	$self->_manual_unseal_node( $self->env, '10.0.20.5' );
+	my ($line) = grep {/Enter the unseal keys/} @said;
+	return $line // '';
+}
+
+subtest '_manual_unseal_node asks for the keys a partial round still needs' => sub {
+	like( prompt_line( progress => 1 ), qr/\(2 more needed, input is hidden\)/, 'gives the number still needed' );
+	like( prompt_line( progress => 0 ), qr/\(3 needed, input is hidden\)/, 'gives the threshold when there is no round' );
+	like( prompt_line( progress => 'notanumber' ), qr/\(3 needed, input is hidden\)/, 'gives the threshold when the progress is unknown' );
+};
+
 # --- the kit's own round at the prompt -------------------------------------------
 # When the reset after the kit's own failed keys does not go through, the
 # prompt tries it once more, matched to the round those keys went into.

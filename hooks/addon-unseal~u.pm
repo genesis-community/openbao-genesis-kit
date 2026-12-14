@@ -432,7 +432,10 @@ sub _unseal_request {
 # up. The one reset here is around the kit's own keys. When this run's
 # stored or handed-over keys left a round that could not be discarded, it
 # is tried once more, matched to that round's nonce, and if the round is
-# still there the prompt says it holds keys this run sent. A typed key that
+# still there the prompt says it holds keys this run sent. The prompt asks
+# for the keys a typed round still needs, and for the whole threshold when
+# there is no round, its progress is unknown, or it holds the kit's own
+# keys, which may fail it when it fills. A typed key that
 # fills a round the node then discards is not blamed, and the prompt says
 # every holder must enter a share again. Returns 1 when the node ends up
 # unsealed.
@@ -448,6 +451,7 @@ sub _manual_unseal_node {
 		if defined($kit_round) && length($kit_round) && $self->_reset_unseal_round($ip, $kit_round);
 	my $threshold = _whole($status->{t}) || 3;
 	my $held      = _whole($status->{progress});
+	my $needed    = $threshold;
 	if ($status->{sealed} && $held) {
 		my $after = "Keys typed here add to that round, so if one of those keys is stale the round fails when it fills, and a full threshold is needed after that.";
 		if (defined($kit_round) && length($kit_round) && ($status->{nonce} // '') eq $kit_round) {
@@ -456,9 +460,10 @@ sub _manual_unseal_node {
 			info("  #Y{!} The node at %s holds %d of %d keys, and the round may hold keys this run sent, which did not open it. %s", $ip, $held, $threshold, $after);
 		} else {
 			info("  The node at %s holds %d of %d keys from an earlier entry, and the keys typed here add to them.", $ip, $held, $threshold);
+			$needed = $threshold - $held . ' more' if $held < $threshold;
 		}
 	}
-	info("  Enter the unseal keys for the node at $ip ($threshold needed, input is hidden):");
+	info("  Enter the unseal keys for the node at %s (%s needed, input is hidden):", $ip, $needed);
 	my $attempts = 0;
 	my $progress = $status->{sealed} ? $held // 0 : 0;
 	while ($attempts < $threshold + 2) {
