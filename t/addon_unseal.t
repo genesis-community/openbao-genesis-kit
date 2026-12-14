@@ -673,31 +673,37 @@ subtest '_manual_unseal_node stops prompting once a joining node is finishing' =
 	is( $nodes->{'10.0.24.5'}{progress}, 0, 'starts no new round' );
 };
 
-subtest '_manual_unseal_node discards a leftover round before the prompts' => sub {
+subtest '_manual_unseal_node continues a partial round and says so' => sub {
+	my @said;
 	no strict 'refs';
 	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
 	my $asked = 0;
 	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub { $asked++; "typedunsealkey$asked" };
-	my ( $nodes, $calls ) = raft_cluster( '10.0.20.5' => { leader => 1, round => [ @STALE[ 0, 1 ] ] } );
+	my ( $nodes, $calls ) = raft_cluster( '10.0.20.5' => { leader => 1, round => ['earlierholdershare'] } );
 	my $self = build_self();
 
 	is( $self->_manual_unseal_node( $self->env, '10.0.20.5' ), 1, 'opens the node' );
-	is( $asked, 3, 'needs exactly the threshold of typed keys' );
-	is( $nodes->{'10.0.20.5'}{resets}, 1, 'discards the leftover round' );
-	is( leaked( $calls, [], map {"typedunsealkey$_"} 1 .. 3 ), 0, 'no typed key reaches argv or a reset body' );
+	is( $asked, 2, 'the typed keys add to the round the node holds' );
+	is( resets_sent($calls), 0, 'sends no reset' );
+	ok( ( grep {/holds 1 of 3 keys/} @said ), 'says how far the round is' );
+	is( leaked( $calls, \@said, 'earlierholdershare', map {"typedunsealkey$_"} 1 .. 2 ), 0, 'no key reaches argv or the output' );
 };
 
-subtest '_manual_unseal_node leaves no partial round when the keys fall short' => sub {
+subtest '_manual_unseal_node keeps a typed round that falls short' => sub {
+	my @said;
 	no strict 'refs';
 	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
 	my @typed = ( 'typedunsealkey1', 'typedunsealkey2', '' );
 	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub { shift @typed };
-	my ($nodes) = raft_cluster( '10.0.20.5' => { leader => 1 } );
+	my ( $nodes, $calls ) = raft_cluster( '10.0.20.5' => { leader => 1 } );
 	my $self = build_self();
 
-	is( $self->_manual_unseal_node( $self->env, '10.0.20.5' ), 0, 'reports failure' );
-	is( $nodes->{'10.0.20.5'}{submitted}, 2, 'submits the two keys' );
-	is( $nodes->{'10.0.20.5'}{progress}, 0, 'leaves no partial round on the node' );
+	is( $self->_manual_unseal_node( $self->env, '10.0.20.5' ), 0, 'reports the node still sealed' );
+	is( $nodes->{'10.0.20.5'}{progress}, 2, 'keeps the round for the next entry' );
+	is( resets_sent($calls), 0, 'sends no reset' );
+	ok( ( grep {/1 more/} @said ), 'says how many more keys open it' );
 };
 
 # --- _unseal_node: per-node orchestration ----------------------------------------
@@ -911,6 +917,39 @@ subtest 'perform opens nodes with the threshold of typed keys after stale stored
 	is( $r->{asked}, 9, 'needs exactly the threshold of typed keys on each node' );
 	is( scalar( grep { $_->{submitted} >= 5 } values %{ $r->{nodes} } ), 3, 'tried the stored keys on each node first' );
 	is( leaked( $r->{calls}, $r->{said}, @STALE, map {"TYPEDKEY$_"} 1 .. 9 ), 0, 'no key reaches argv, a reset body, or the output' );
+};
+
+subtest 'perform adds up single shares typed in separate runs' => sub {
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::read_json_from = sub {
+		return ( { Tables => [ { Rows => [ map { { ips => $_ } } @THREE ] } ] }, 0 );
+	};
+	# Each node's prompt takes one share and then an empty line.
+	my ( $share, $turn ) = ( '', 0 );
+	my @said;
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub {
+		my $f = shift // '';
+		push @said, @_ ? sprintf( $f, @_ ) : $f;
+		$turn = 0 if $said[-1] =~ /Enter the unseal keys/;
+	};
+	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub { $turn++ ? '' : $share };
+	stub_pause();
+	my ( $nodes, $calls ) = raft_cluster( map { ( $_ => { leader => 1 } ) } @THREE );
+
+	my @results;
+	for my $run ( 1 .. 3 ) {
+		( $share, $turn ) = ( "holderunsealshare$run", 0 );
+		my $self = build_self( vault => MockVault->new( data => {} ) );
+		$self->{allow_prompts} = 1;
+		push @results, $self->perform;
+		is_deeply( [ map { $nodes->{$_}{progress} } @THREE ], [ ($run) x 3 ], "run $run leaves each node at progress $run" )
+			if $run < 3;
+	}
+	is_deeply( \@results, [ 0, 0, 1 ], 'the third run opens the cluster' );
+	is( scalar( grep { $_->{sealed} } values %$nodes ), 0, 'leaves no node sealed' );
+	is( resets_sent($calls), 0, 'sends no reset' );
+	is( leaked( $calls, \@said, map {"holderunsealshare$_"} 1 .. 3 ), 0, 'no share reaches argv or the output' );
 };
 
 subtest 'perform falls back to the single-target path when BOSH discovery fails' => sub {
