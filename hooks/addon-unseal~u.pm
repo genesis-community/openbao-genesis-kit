@@ -302,7 +302,8 @@ sub _submit_keys_to_node {
 sub _reset_unseal_round {
 	my ($self, $ip, $nonce) = @_;
 	my $status = $self->_seal_status($ip);
-	return 0 unless ref($status) eq 'HASH' && $status->{sealed} && ($status->{progress} // 0) > 0;
+	my $progress = ref($status) eq 'HASH' ? _whole($status->{progress}) : undef;
+	return 0 unless $progress && $status->{sealed};
 	return 0 if defined($nonce) && ($status->{nonce} // '') ne $nonce;
 
 	my $curl_opts = $ENV{CURLOPTS} // '';
@@ -313,9 +314,10 @@ sub _reset_unseal_round {
 
 	my ($out, $rc) = run({ stdin => JSON::PP::encode_json({ reset => JSON::PP::true }), stderr => 0 }, @curl_args);
 	my $answer = $rc == 0 && $out ? eval { JSON::PP::decode_json($out) } : undef;
-	if (ref($answer) eq 'HASH' && $answer->{sealed} && !$answer->{progress}) {
-		info("  #Y{!} discarded a partial unseal round that held %d of %s keys on the node at %s",
-			$status->{progress}, $status->{t} // '?', $ip);
+	if (ref($answer) eq 'HASH' && $answer->{sealed} && (_whole($answer->{progress}) // 1) == 0) {
+		my $threshold = _whole($status->{t});
+		info("  #Y{!} discarded a partial unseal round that held %d%s keys on the node at %s",
+			$progress, defined($threshold) ? " of $threshold" : '', $ip);
 		return 1;
 	}
 	info("  #Y{!} could not discard the partial unseal round on the node at %s, so the keys may not open it", $ip);
@@ -327,11 +329,22 @@ sub _reset_unseal_round {
 # A node answers each key it takes with its progress toward the threshold,
 # so an answer that is still sealed with the progress back at 0 means the
 # key completed the threshold and the node is unsealing on its own, as a
-# node joining Raft does. An answer without a progress says nothing.
+# node joining Raft does. An answer without a progress that is a whole
+# number says nothing.
 sub _round_completed {
 	my ($status) = @_;
-	return ref($status) eq 'HASH' && $status->{sealed}
-		&& defined($status->{progress}) && $status->{progress} == 0 ? 1 : 0;
+	return 0 unless ref($status) eq 'HASH' && $status->{sealed};
+	my $progress = _whole($status->{progress});
+	return defined($progress) && $progress == 0 ? 1 : 0;
+}
+# }}}
+
+# _whole - a seal-status count as a number, or undef {{{
+# OpenBAO sends progress and t as whole numbers. Anything else counts as
+# unknown, so it is never compared, printed, or warned about.
+sub _whole {
+	my ($value) = @_;
+	return defined($value) && !ref($value) && $value =~ /\A\d+\z/ ? $value + 0 : undef;
 }
 # }}}
 

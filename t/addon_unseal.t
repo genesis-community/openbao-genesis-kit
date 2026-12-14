@@ -573,6 +573,49 @@ subtest '_reset_unseal_round keeps a round that someone else started' => sub {
 	is( $nodes->{'10.0.20.5'}{progress}, 1, 'keeps the other round' );
 };
 
+# seal_status_stub - one node behind a run() stub whose seal-status answer
+# is the given document.  Keys are refused, and resets are counted.
+sub seal_status_stub {
+	my ($status) = @_;
+	my %seen = ( resets => 0, keys => 0 );
+	my $calls = install_run( sub {
+		my ( $cmd, $opts ) = @_;
+		return ( JSON::PP::encode_json($status), 0 ) if $cmd =~ m{sys/seal-status};
+		if ( $cmd =~ m{sys/unseal} ) {
+			if ( ( $opts->{stdin} // '' ) =~ /"reset"/ ) { $seen{resets}++; return ( '{"sealed":true,"progress":0}', 0 ) }
+			$seen{keys}++;
+			return ( '{"errors":["invalid key"]}', 0 );
+		}
+		return ( '', 0 );
+	} );
+	return ( \%seen, $calls );
+}
+
+subtest 'a progress that is not a whole number counts as unknown' => sub {
+	my @warned;
+	local $SIG{__WARN__} = sub { push @warned, @_ };
+	my ($seen) = seal_status_stub( { sealed => JSON::PP::true, t => 3, progress => 'notanumber' } );
+	my $self = build_self();
+
+	is( $self->_reset_unseal_round('10.0.20.5'), 0, 'reports nothing discarded' );
+	is( $seen->{resets}, 0, 'sends no reset' );
+	is( Genesis::Hook::Addon::Openbao::Unseal::_round_completed( { sealed => JSON::PP::true, progress => 'notanumber' } ), 0,
+		'does not read the answer as a completed round' );
+	is( scalar(@warned), 0, 'Perl prints no warning' );
+};
+
+subtest 'a threshold that is not a whole number is never printed' => sub {
+	my @said;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
+	my ($seen) = seal_status_stub( { sealed => JSON::PP::true, t => { odd => 1 }, progress => 2 } );
+	my $self = build_self();
+
+	is( $self->_reset_unseal_round('10.0.20.5'), 1, 'still discards the round' );
+	is( scalar( grep { /HASH\(|odd/ } @said ), 0, 'prints nothing from the threshold field' );
+};
+
 # --- _manual_unseal_node ---------------------------------------------------------
 
 subtest '_manual_unseal_node prompts and submits keys to the node itself' => sub {
