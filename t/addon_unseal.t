@@ -741,6 +741,26 @@ subtest '_submit_keys_to_node still tries its keys when the seal status cannot b
 	is( resets_sent($calls), 0, 'sends no reset' );
 };
 
+subtest 'a progress sent as a JSON boolean counts as unknown' => sub {
+	my ($seen) = seal_status_stub( { sealed => JSON::PP::true, t => 3, progress => JSON::PP::true } );
+	my $self = build_self();
+
+	is( $self->_reset_unseal_round('10.0.20.5'), 0, 'reports nothing discarded' );
+	is( $seen->{resets}, 0, 'sends no reset' );
+};
+
+subtest '_reset_unseal_round counts a reset answer without a progress as a failure' => sub {
+	my @said;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
+	one_node( progress => 2, nonce => 'a-leftover-round', on_reset => sub { return ( '{"sealed":true}', 0 ) } );
+	my $self = build_self();
+
+	is( $self->_reset_unseal_round('10.0.20.5'), 0, 'reports nothing discarded' );
+	ok( ( grep {/could not discard/} @said ), 'says the round could not be discarded' );
+};
+
 # --- _manual_unseal_node ---------------------------------------------------------
 
 subtest '_manual_unseal_node prompts and submits keys to the node itself' => sub {
@@ -829,6 +849,25 @@ subtest '_manual_unseal_node keeps a typed round that falls short' => sub {
 	is( $nodes->{'10.0.20.5'}{progress}, 2, 'keeps the round for the next entry' );
 	is( resets_sent($calls), 0, 'sends no reset' );
 	ok( ( grep {/1 more/} @said ), 'says how many more keys open it' );
+};
+
+subtest '_manual_unseal_node reports a node that opened although its answers were lost' => sub {
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	my @typed = ( 'typedunsealkey1', '' );
+	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub { shift @typed };
+	# The typed key's answer is lost, and the node is open by the time the
+	# prompts end, as when another holder finishes the round meanwhile.
+	one_node(
+		on_key    => sub { return ( '', 28 ) },
+		on_status => sub {
+			my ( $n, $status ) = @_;
+			return $n->{keys} ? ( '{"sealed":false,"t":3,"progress":0}', 0 ) : $status->();
+		},
+	);
+	my $self = build_self();
+
+	is( $self->_manual_unseal_node( $self->env, '10.0.20.5' ), 1, 'reports the node unsealed' );
 };
 
 # --- _unseal_node: per-node orchestration ----------------------------------------
