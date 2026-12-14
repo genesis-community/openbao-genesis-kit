@@ -152,15 +152,29 @@ sub install_run {
 # progress back at 0, as a Raft join does, and the node unseals after it
 # has answered finish_polls more seal-status calls.  A key submitted after
 # that starts a new round, and one submitted before the node joined is
-# counted in early.  Returns the cluster state and the run() calls.
+# counted in early.
+#
+# Rounds behave as OpenBAO's do.  A node keeps the keys of its unfinished
+# round, which round can preset as a leftover, and each round has its own
+# nonce.  A key already in the round is ignored.  A key whose name starts
+# with stale belongs to an earlier cluster, so a round that holds one fails
+# as a whole at the threshold, and the node answers with an error and
+# forgets the round.  A request with reset set discards the round of a
+# sealed node, is refused by an unsealed one, and is refused by any node
+# with refuse_reset set.  resets counts the rounds a node discarded.
+# Returns the cluster state and the run() calls.
 sub raft_cluster {
 	my (%nodes) = @_;
+	my $rounds = 0;
 	for my $n ( values %nodes ) {
 		$n->{t} //= 3;
 		$n->{sealed} //= 1;
 		$n->{joined} //= 1;
-		$n->{progress} = 0;
+		$n->{round} //= [];
+		$n->{nonce} = @{ $n->{round} } ? 'round-' . ++$rounds : '';
+		$n->{progress} = scalar @{ $n->{round} };
 		$n->{submitted} = 0;
+		$n->{resets} = 0;
 	}
 	my $calls = install_run( sub {
 		my ( $cmd, $opts ) = @_;
@@ -179,29 +193,70 @@ sub raft_cluster {
 				sealed      => $n->{sealed} ? JSON::PP::true : JSON::PP::false,
 				t           => $n->{joined} ? $n->{t} : 0,
 				progress    => $n->{progress},
+				nonce       => $n->{nonce},
 			} ), 0 );
 		}
 		if ( $cmd =~ m{https://([\d.]+)/v1/sys/unseal} ) {
 			my $n = $nodes{$1} or return ( '', 7 );
+			my $body = eval { JSON::PP::decode_json( $opts->{stdin} // '' ) } // {};
+			my $answer = sub {
+				return ( JSON::PP::encode_json( {
+					sealed   => $n->{sealed} ? JSON::PP::true : JSON::PP::false,
+					t        => $n->{t},
+					progress => $n->{progress},
+					nonce    => $n->{nonce},
+				} ), 0 );
+			};
+			if ( $body->{reset} ) {
+				return ( '{"errors":["vault is unsealed"]}', 0 ) unless $n->{sealed};
+				return ( '{"errors":["reset refused"]}', 0 ) if $n->{refuse_reset};
+				$n->{resets}++ if @{ $n->{round} };
+				@{ $n->{round} } = ();
+				$n->{progress} = 0;
+				$n->{nonce} = '';
+				return $answer->();
+			}
 			$n->{submitted}++;
 			unless ( $n->{joined} ) {
 				$n->{early}++;
 				return ( '{"errors":["Vault is not initialized"]}', 0 );
 			}
-			$n->{progress}++;
+			my $key = $body->{key} // '';
+			return $answer->() if grep { $_ eq $key } @{ $n->{round} };
+			$n->{nonce} = 'round-' . ++$rounds unless @{ $n->{round} };
+			push @{ $n->{round} }, $key;
+			$n->{progress} = scalar @{ $n->{round} };
 			if ( $n->{progress} >= $n->{t} ) {
+				my $stale = grep { /^stale/i } @{ $n->{round} };
+				@{ $n->{round} } = ();
 				$n->{progress} = 0;
+				$n->{nonce} = '';
+				return ( '{"errors":["unseal failed, invalid key"]}', 0 ) if $stale;
 				if ( $n->{leader} ) { $n->{sealed} = 0 } else { $n->{finishing} = 1 }
 			}
-			return ( JSON::PP::encode_json( {
-				sealed   => $n->{sealed} ? JSON::PP::true : JSON::PP::false,
-				t        => $n->{t},
-				progress => $n->{progress},
-			} ), 0 );
+			return $answer->();
 		}
 		return ( '', 0 );
 	} );
 	return ( \%nodes, $calls );
+}
+
+# resets_sent - how many reset requests the run() calls hold
+sub resets_sent {
+	my ($calls) = @_;
+	return scalar grep { ( $_->{opts}{stdin} // '' ) =~ /"reset"/ } @$calls;
+}
+
+# leaked - how many argv elements, reset bodies, and lines said carry one of
+# the keys.  A failure reports the count and never names a key.
+sub leaked {
+	my ( $calls, $said, @keys ) = @_;
+	my @text = (
+		( map { @{ $_->{args} } } @$calls ),
+		( map { $_->{opts}{stdin} } grep { ( $_->{opts}{stdin} // '' ) =~ /"reset"/ } @$calls ),
+		@{ $said // [] },
+	);
+	return scalar grep { my $t = $_; grep { index( $t, $_ ) >= 0 } @keys } @text;
 }
 
 # stub_pause - count the seconds the addon would sleep, without sleeping
@@ -434,6 +489,90 @@ subtest '_unseal_node reports a joining node unsealed, not failed' => sub {
 	ok( !( grep {/automatic unseal failed/} @said ), 'never says the automatic unseal failed' );
 };
 
+# --- unseal rounds ----------------------------------------------------------------
+# A node keeps the keys of an unfinished round, and a round that holds a
+# stale key fails as a whole once a key completes the threshold.  These
+# cover the round each set of keys finds on a node and leaves behind.
+
+my @STALE = map {"staleunsealkey$_"} 1 .. 5;
+my @GOOD  = map {"goodunsealkey$_"} 1 .. 3;
+
+subtest '_submit_keys_to_node discards a leftover round before its keys' => sub {
+	my ( $nodes, $calls ) = raft_cluster( '10.0.20.5' => { leader => 1, round => [ @STALE[ 0, 1 ] ] } );
+	my @said;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
+	my $self = build_self();
+
+	is( $self->_submit_keys_to_node( '10.0.20.5', [@GOOD] ), 1, 'opens the node with exactly the threshold of good keys' );
+	is( $nodes->{'10.0.20.5'}{resets}, 1, 'discards the leftover round' );
+	is( $nodes->{'10.0.20.5'}{submitted}, 3, 'submits each key once' );
+	is( leaked( $calls, \@said, @GOOD, @STALE ), 0, 'no key reaches argv, a reset body, or the output' );
+};
+
+subtest '_submit_keys_to_node leaves no partial round when its keys fail' => sub {
+	my ( $nodes, $calls ) = raft_cluster( '10.0.20.5' => { leader => 1 } );
+	my $self = build_self();
+
+	is( $self->_submit_keys_to_node( '10.0.20.5', [@STALE] ), 0, 'reports failure' );
+	is( $nodes->{'10.0.20.5'}{submitted}, 5, 'tries every key' );
+	is( $nodes->{'10.0.20.5'}{progress}, 0, 'leaves no partial round on the node' );
+	is( leaked( $calls, [], @STALE ), 0, 'no key reaches argv or a reset body' );
+};
+
+subtest '_submit_keys_to_node sends no reset to an unsealed node' => sub {
+	my ( $nodes, $calls ) = raft_cluster( '10.0.20.5' => { leader => 1, sealed => 0 } );
+	my $self = build_self();
+
+	is( $self->_submit_keys_to_node( '10.0.20.5', [@GOOD] ), 1, 'reports the node unsealed' );
+	is( resets_sent($calls), 0, 'sends no reset' );
+};
+
+subtest '_submit_keys_to_node never resets a node that is finishing its round' => sub {
+	local $ENV{OPENBAO_UNSEAL_WAIT} = 12;
+	stub_pause();
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub {''};
+	my ( $nodes, $calls ) = raft_cluster(
+		'10.0.20.5' => { sealed => 0, leader => 1 },
+		'10.0.24.5' => { finish_polls => 1000 },
+	);
+	my $self = build_self();
+	$self->{allow_prompts} = 1;
+
+	my $r = $self->_unseal_node( { index => 1, ip => '10.0.24.5' }, [@GOOD] );
+	is( $r->{unsealed}, 0, 'reports the node still sealed after the bound' );
+	is( $nodes->{'10.0.24.5'}{submitted}, 3, 'stops at the key that completes the round' );
+	is( resets_sent($calls), 0, 'sends no reset to the finishing node, before or after the prompt' );
+};
+
+subtest '_submit_keys_to_node still tries its keys when the reset is refused' => sub {
+	my ( $nodes, $calls ) = raft_cluster( '10.0.20.5' => { leader => 1, refuse_reset => 1, round => [ @STALE[ 0, 1 ] ] } );
+	my @said;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
+	my $self = build_self();
+
+	my $ok = eval { $self->_submit_keys_to_node( '10.0.20.5', [@GOOD] ) };
+	is( $@, '', 'does not die' );
+	ok( resets_sent($calls) >= 1, 'asked for the reset' );
+	is( $nodes->{'10.0.20.5'}{submitted}, 3, 'still submits every key' );
+	ok( ( grep {/could not discard/} @said ), 'says the round could not be discarded' );
+	is( leaked( $calls, \@said, @GOOD, @STALE ), 0, 'no key reaches argv, a reset body, or the output' );
+};
+
+subtest '_reset_unseal_round keeps a round that someone else started' => sub {
+	my ( $nodes, $calls ) = raft_cluster( '10.0.20.5' => { leader => 1, round => ['otherunsealkey1'] } );
+	my $self = build_self();
+
+	is( $self->_reset_unseal_round( '10.0.20.5', 'round-that-ended' ), 0, 'reports nothing discarded' );
+	is( resets_sent($calls), 0, 'sends no reset' );
+	is( $nodes->{'10.0.20.5'}{progress}, 1, 'keeps the other round' );
+};
+
 # --- _manual_unseal_node ---------------------------------------------------------
 
 subtest '_manual_unseal_node prompts and submits keys to the node itself' => sub {
@@ -489,6 +628,33 @@ subtest '_manual_unseal_node stops prompting once a joining node is finishing' =
 	is( $self->_manual_unseal_node( $self->env, '10.0.24.5' ), 1, 'reports the node unsealed' );
 	is( $asked, 3, 'asks for no key after the one that completes the round' );
 	is( $nodes->{'10.0.24.5'}{progress}, 0, 'starts no new round' );
+};
+
+subtest '_manual_unseal_node discards a leftover round before the prompts' => sub {
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	my $asked = 0;
+	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub { $asked++; "typedunsealkey$asked" };
+	my ( $nodes, $calls ) = raft_cluster( '10.0.20.5' => { leader => 1, round => [ @STALE[ 0, 1 ] ] } );
+	my $self = build_self();
+
+	is( $self->_manual_unseal_node( $self->env, '10.0.20.5' ), 1, 'opens the node' );
+	is( $asked, 3, 'needs exactly the threshold of typed keys' );
+	is( $nodes->{'10.0.20.5'}{resets}, 1, 'discards the leftover round' );
+	is( leaked( $calls, [], map {"typedunsealkey$_"} 1 .. 3 ), 0, 'no typed key reaches argv or a reset body' );
+};
+
+subtest '_manual_unseal_node leaves no partial round when the keys fall short' => sub {
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	my @typed = ( 'typedunsealkey1', 'typedunsealkey2', '' );
+	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub { shift @typed };
+	my ($nodes) = raft_cluster( '10.0.20.5' => { leader => 1 } );
+	my $self = build_self();
+
+	is( $self->_manual_unseal_node( $self->env, '10.0.20.5' ), 0, 'reports failure' );
+	is( $nodes->{'10.0.20.5'}{submitted}, 2, 'submits the two keys' );
+	is( $nodes->{'10.0.20.5'}{progress}, 0, 'leaves no partial round on the node' );
 };
 
 # --- _unseal_node: per-node orchestration ----------------------------------------
@@ -619,7 +785,7 @@ sub drive_join {
 	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub { $asked++; "TYPEDKEY$asked" };
 	my $slept = stub_pause();
 	my ( $nodes, $calls ) = raft_cluster( %{ $o{nodes} } );
-	my $self = build_self( vault => MockVault->new( data => {} ), ( $o{keys} ? ( seal_keys => $o{keys} ) : () ) );
+	my $self = build_self( vault => MockVault->new( data => $o{stored} // {} ), ( $o{keys} ? ( seal_keys => $o{keys} ) : () ) );
 	$self->{allow_prompts} = $o{prompts} ? 1 : 0;
 	my $result = $self->perform;
 	return { result => $result, nodes => $nodes, calls => $calls, said => \@said, asked => $asked, slept => $$slept };
@@ -675,6 +841,33 @@ subtest 'perform gives up on a follower that never joins' => sub {
 	is( $r->{nodes}{'10.0.28.5'}{submitted}, 0, 'submits no key to the follower' );
 	is( $r->{slept}, 9, 'waits no longer than OPENBAO_JOIN_WAIT' );
 	ok( ( grep {/has not joined/} @{ $r->{said} } ), 'says the follower has not joined' );
+};
+
+my @THREE = ( '10.0.20.5', '10.0.24.5', '10.0.28.5' );
+
+subtest 'perform leaves no partial round when the handed keys are stale' => sub {
+	my $r = drive_join( order => [@THREE], nodes => { map { ( $_ => { leader => 1 } ) } @THREE }, keys => [@STALE] );
+	is( $r->{result}, 0, 'reports failure' );
+	is( scalar( grep { $_->{sealed} } values %{ $r->{nodes} } ), 3, 'leaves every node sealed' );
+	is( scalar( grep { $_->{progress} } values %{ $r->{nodes} } ), 0, 'leaves no partial round on any node' );
+	is( leaked( $r->{calls}, $r->{said}, @STALE ), 0, 'no key reaches argv, a reset body, or the output' );
+};
+
+subtest 'perform opens nodes that hold leftover rounds with handed keys' => sub {
+	my $r = drive_join( order => [@THREE], nodes => { map { ( $_ => { leader => 1, round => [ @STALE[ 0, 1 ] ] } ) } @THREE },
+		keys => [@GOOD] );
+	is( $r->{result}, 1, 'reports every node unsealed' );
+	is( scalar( grep { $_->{resets} } values %{ $r->{nodes} } ), 3, 'discards the leftover round on each node' );
+	is( leaked( $r->{calls}, $r->{said}, @GOOD, @STALE ), 0, 'no key reaches argv, a reset body, or the output' );
+};
+
+subtest 'perform opens nodes with the threshold of typed keys after stale stored keys' => sub {
+	my $r = drive_join( order => [@THREE], nodes => { map { ( $_ => { leader => 1 } ) } @THREE },
+		stored => { map { ( "key$_" => $STALE[ $_ - 1 ] ) } 1 .. 5 }, prompts => 1 );
+	is( $r->{result}, 1, 'reports every node unsealed' );
+	is( $r->{asked}, 9, 'needs exactly the threshold of typed keys on each node' );
+	is( scalar( grep { $_->{submitted} >= 5 } values %{ $r->{nodes} } ), 3, 'tried the stored keys on each node first' );
+	is( leaked( $r->{calls}, $r->{said}, @STALE, map {"TYPEDKEY$_"} 1 .. 9 ), 0, 'no key reaches argv, a reset body, or the output' );
 };
 
 subtest 'perform falls back to the single-target path when BOSH discovery fails' => sub {

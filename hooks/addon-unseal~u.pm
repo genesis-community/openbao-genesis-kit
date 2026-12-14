@@ -261,19 +261,65 @@ sub _node_sealed {
 # threshold on a node joining Raft does not unseal it at once: the node
 # answers sealed with its progress back at 0 and unseals on its own seconds
 # later. Another key would start a new round, so the addon stops there and
-# waits for the node, within OPENBAO_UNSEAL_WAIT. Returns 1/0.
+# waits for the node, within OPENBAO_UNSEAL_WAIT. The keys start a round of
+# their own, and keys that leave the node sealed take their partial round
+# with them, as _reset_unseal_round describes. Returns 1/0.
 sub _submit_keys_to_node {
 	my ($self, $ip, $keys) = @_;
+	return 0 unless $keys && @$keys;
 
+	$self->_reset_unseal_round($ip);
+	my $nonce;
 	for my $key (@$keys) {
 		my $status = $self->_unseal_request($ip, $key);
 		next unless $status;
 		return 1 unless $status->{sealed};
 		return $self->_await_unsealed($ip) if _round_completed($status);
+		$nonce = $status->{nonce} if defined($status->{nonce}) && length($status->{nonce});
 	}
 
 	my $final = $self->_node_sealed($ip);
-	return defined($final) && !$final ? 1 : 0;
+	return 1 if defined($final) && !$final;
+	$self->_reset_unseal_round($ip, $nonce);
+	return 0;
+}
+# }}}
+
+# _reset_unseal_round - discard a node's partial unseal round {{{
+# A node keeps the keys of an unfinished round until a key completes the
+# threshold, and then it forgets the round whether or not the keys opened
+# it. A round that holds a stale key therefore fails as a whole, and keys
+# submitted on top of a leftover round can fail although enough of them are
+# good. Before a set of keys, and after a set that leaves the node sealed,
+# the addon reads the node's seal-status and asks sys/unseal for a reset
+# only when the node is sealed and holds a partial round. An unsealed node,
+# and a node finishing a round that a key completed, report no progress and
+# are left alone. Given the nonce of the round the keys went into, the
+# round is discarded only while it is still that round, so a round started
+# since then is kept. A reset that fails or is refused is reported and
+# never stops the unseal. The body carries no key. Returns 1 when a round
+# was discarded.
+sub _reset_unseal_round {
+	my ($self, $ip, $nonce) = @_;
+	my $status = $self->_seal_status($ip);
+	return 0 unless ref($status) eq 'HASH' && $status->{sealed} && ($status->{progress} // 0) > 0;
+	return 0 if defined($nonce) && ($status->{nonce} // '') ne $nonce;
+
+	my $curl_opts = $ENV{CURLOPTS} // '';
+	my $timeout   = $ENV{TIMEOUT}  // 5;
+	my @curl_args = ('curl', '-Lsk');
+	push @curl_args, split(' ', $curl_opts) if $curl_opts;
+	push @curl_args, ('-m', $timeout, '-X', 'PUT', '--data-binary', '@-', Genesis::Hook::Openbao::SealCustody::node_url($ip) . '/v1/sys/unseal');
+
+	my ($out, $rc) = run({ stdin => JSON::PP::encode_json({ reset => JSON::PP::true }), stderr => 0 }, @curl_args);
+	my $answer = $rc == 0 && $out ? eval { JSON::PP::decode_json($out) } : undef;
+	if (ref($answer) eq 'HASH' && $answer->{sealed} && !$answer->{progress}) {
+		info("  #Y{!} discarded a partial unseal round that held %d of %s keys on the node at %s",
+			$status->{progress}, $status->{t} // '?', $ip);
+		return 1;
+	}
+	info("  #Y{!} could not discard the partial unseal round on the node at %s, so the keys may not open it", $ip);
+	return 0;
 }
 # }}}
 
@@ -354,7 +400,9 @@ sub _unseal_request {
 # repointing that alias at a sealed peer breaks every later safe call and
 # strands the operator without auth. A key that completes the threshold on a
 # node joining Raft ends the prompts, and the addon waits for the node as
-# _submit_keys_to_node does. Returns 1 when the node ends up unsealed.
+# _submit_keys_to_node does. The typed keys start a round of their own, and
+# keys that leave the node sealed take their partial round with them, as
+# _reset_unseal_round describes. Returns 1 when the node ends up unsealed.
 sub _manual_unseal_node {
 	my ($self, $env, $ip) = @_;
 	my $status = $self->_seal_status($ip);
@@ -363,8 +411,10 @@ sub _manual_unseal_node {
 		return 0;
 	}
 	my $threshold = $status->{t} || 3;
+	$self->_reset_unseal_round($ip);
 	info("  Enter the unseal keys for the node at $ip ($threshold needed, input is hidden):");
 	my $attempts = 0;
+	my $nonce;
 	while ($attempts < $threshold + 2) {
 		my $key = prompt_for_password("  Key: ");
 		last if !defined($key) || $key eq '';
@@ -376,9 +426,12 @@ sub _manual_unseal_node {
 		}
 		return 1 unless $answer->{sealed};
 		return $self->_await_unsealed($ip) if _round_completed($answer);
+		$nonce = $answer->{nonce} if defined($answer->{nonce}) && length($answer->{nonce});
 	}
 	my $final = $self->_node_sealed($ip);
-	return defined($final) && !$final ? 1 : 0;
+	return 1 if defined($final) && !$final;
+	$self->_reset_unseal_round($ip, $nonce) if $attempts;
+	return 0;
 }
 # }}}
 
