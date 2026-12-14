@@ -348,11 +348,12 @@ sub _round_completed {
 # }}}
 
 # _whole - a seal-status count as a number, or undef {{{
-# OpenBAO sends progress and t as whole numbers. Anything else counts as
-# unknown, so it is never compared, printed, or warned about.
+# OpenBAO sends progress and t as whole numbers. Anything else, digits
+# outside ASCII included, counts as unknown, so it is never compared,
+# printed, or warned about.
 sub _whole {
 	my ($value) = @_;
-	return defined($value) && !ref($value) && $value =~ /\A\d+\z/ ? $value + 0 : undef;
+	return defined($value) && !ref($value) && $value =~ /\A[0-9]+\z/ ? $value + 0 : undef;
 }
 # }}}
 

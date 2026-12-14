@@ -604,6 +604,20 @@ subtest 'a progress that is not a whole number counts as unknown' => sub {
 	is( scalar(@warned), 0, 'Perl prints no warning' );
 };
 
+subtest 'a progress in digits other than ASCII counts as unknown' => sub {
+	my @warned;
+	local $SIG{__WARN__} = sub { push @warned, @_ };
+	my $digit = "\x{0661}";    # ARABIC-INDIC DIGIT ONE
+	my ($seen) = seal_status_stub( { sealed => JSON::PP::true, t => 3, progress => $digit } );
+	my $self = build_self();
+
+	is( $self->_reset_unseal_round('10.0.20.5'), 0, 'reports nothing discarded' );
+	is( $seen->{resets}, 0, 'sends no reset' );
+	is( Genesis::Hook::Addon::Openbao::Unseal::_round_completed( { sealed => JSON::PP::true, progress => "\x{0660}" } ), 0,
+		'does not read the answer as a completed round' );
+	is( scalar(@warned), 0, 'Perl prints no warning' );
+};
+
 subtest 'a threshold that is not a whole number is never printed' => sub {
 	my @said;
 	no strict 'refs';
