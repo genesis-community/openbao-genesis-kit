@@ -432,8 +432,10 @@ sub _unseal_request {
 # up. The one reset here is around the kit's own keys. When this run's
 # stored or handed-over keys left a round that could not be discarded, it
 # is tried once more, matched to that round's nonce, and if the round is
-# still there the prompt says it holds keys this run sent. Returns 1 when
-# the node ends up unsealed.
+# still there the prompt says it holds keys this run sent. A typed key that
+# fills a round the node then discards is not blamed, and the prompt says
+# every holder must enter a share again. Returns 1 when the node ends up
+# unsealed.
 sub _manual_unseal_node {
 	my ($self, $env, $ip) = @_;
 	my $status = $self->_seal_status($ip);
@@ -458,17 +460,28 @@ sub _manual_unseal_node {
 	}
 	info("  Enter the unseal keys for the node at $ip ($threshold needed, input is hidden):");
 	my $attempts = 0;
+	my $progress = $status->{sealed} ? $held // 0 : 0;
 	while ($attempts < $threshold + 2) {
 		my $key = prompt_for_password("  Key: ");
 		last if !defined($key) || $key eq '';
 		$attempts++;
 		my $answer = $self->_unseal_request($ip, $key);
 		if (!$answer) {
+			# A key that fills the round makes the node combine it, and a
+			# round that fails is gone, whichever of its keys was wrong.
+			my $now = $progress && $progress == $threshold - 1 ? $self->_seal_status($ip) : undef;
+			if (ref($now) eq 'HASH' && $now->{sealed} && (_whole($now->{progress}) // 1) == 0) {
+				info("  #Y{!} That key filled the round on the node at %s, and the keys in it did not open the node, so the node discarded the round. "
+					. "One of the keys in it was wrong, so every holder must enter a share again.", $ip);
+				$progress = 0;
+				next;
+			}
 			info("  #Y{!} node at $ip rejected that key or did not answer");
 			next;
 		}
 		return 1 unless $answer->{sealed};
 		return $self->_await_unsealed($ip) if _round_completed($answer);
+		$progress = _whole($answer->{progress}) // $progress;
 	}
 	my $final = $self->_seal_status($ip);
 	return 0 unless ref($final) eq 'HASH' && exists $final->{sealed};

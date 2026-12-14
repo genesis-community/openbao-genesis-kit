@@ -872,6 +872,39 @@ subtest '_manual_unseal_node reports a node that opened although its answers wer
 	is( $self->_manual_unseal_node( $self->env, '10.0.20.5' ), 1, 'reports the node unsealed' );
 };
 
+subtest '_manual_unseal_node says a failed round is gone and every share is needed again' => sub {
+	my @said;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
+	my @typed = ( 'goodholdershare3', '' );
+	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub { shift @typed };
+	# An earlier run kept a wrong share and a good one.
+	my ($nodes) = raft_cluster( '10.0.20.5' => { leader => 1, round => [ 'staleholdershare1', 'goodholdershare2' ] } );
+	my $self = build_self();
+
+	is( $self->_manual_unseal_node( $self->env, '10.0.20.5' ), 0, 'reports the node still sealed' );
+	is( $nodes->{'10.0.20.5'}{progress}, 0, 'the node discarded the round' );
+	ok( ( grep {/discarded the round/} @said ), 'says the round is discarded' );
+	ok( ( grep {/every holder must enter a share again/} @said ), 'says every holder must enter a share again' );
+	ok( !( grep {/rejected that key/} @said ), 'does not blame the key that filled the round' );
+};
+
+subtest '_manual_unseal_node blames no round when a lost answer leaves it in place' => sub {
+	my @said;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
+	my @typed = ( 'typedunsealkey1', '' );
+	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub { shift @typed };
+	one_node( progress => 2, nonce => 'a-holders-round', on_key => sub { return ( '', 28 ) } );
+	my $self = build_self();
+
+	is( $self->_manual_unseal_node( $self->env, '10.0.20.5' ), 0, 'reports the node still sealed' );
+	ok( ( grep {/rejected that key or did not answer/} @said ), 'says the key was rejected or not answered' );
+	ok( !( grep {/discarded the round/} @said ), 'does not say the round is gone' );
+};
+
 # --- the kit's own round at the prompt -------------------------------------------
 # When the reset after the kit's own failed keys does not go through, the
 # prompt tries it once more, matched to the round those keys went into.
