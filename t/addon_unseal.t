@@ -161,7 +161,8 @@ sub install_run {
 # as a whole at the threshold, and the node answers with an error and
 # forgets the round.  A request with reset set discards the round of a
 # sealed node, is refused by an unsealed one, and is refused by any node
-# with refuse_reset set.  resets counts the rounds a node discarded.
+# with refuse_reset set.  A node with reset_fails set times out on that
+# many resets first.  resets counts the rounds a node discarded.
 # Returns the cluster state and the run() calls.
 sub raft_cluster {
 	my (%nodes) = @_;
@@ -210,6 +211,7 @@ sub raft_cluster {
 			if ( $body->{reset} ) {
 				return ( '{"errors":["vault is unsealed"]}', 0 ) unless $n->{sealed};
 				return ( '{"errors":["reset refused"]}', 0 ) if $n->{refuse_reset};
+				return ( '', 28 ) if ( $n->{reset_fails} // 0 ) > 0 && $n->{reset_fails}--;
 				$n->{resets}++ if @{ $n->{round} };
 				@{ $n->{round} } = ();
 				$n->{progress} = 0;
@@ -868,6 +870,82 @@ subtest '_manual_unseal_node reports a node that opened although its answers wer
 	my $self = build_self();
 
 	is( $self->_manual_unseal_node( $self->env, '10.0.20.5' ), 1, 'reports the node unsealed' );
+};
+
+# --- the kit's own round at the prompt -------------------------------------------
+# When the reset after the kit's own failed keys does not go through, the
+# prompt tries it once more, matched to the round those keys went into.
+
+# kit_round_prompt - stale stored keys fail on one node, then the prompt runs
+sub kit_round_prompt {
+	my (%o) = @_;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	my @said;
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
+	my @typed = @{ $o{typed} // [] };
+	my $asked = 0;
+	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub { $asked++; shift(@typed) // '' };
+	my ( $nodes, $calls ) = raft_cluster( '10.0.20.5' => { leader => 1, reset_fails => $o{reset_fails} } );
+	my $self = build_self();
+	$self->{allow_prompts} = 1;
+	is( $self->_submit_keys_to_node( '10.0.20.5', [ @STALE[ 0, 1 ] ] ), 0, 'the stored keys fail' );
+	$o{between}->( $nodes->{'10.0.20.5'} ) if $o{between};
+	my $before = resets_sent($calls);
+	my $opened = $self->_manual_unseal_node( $self->env, '10.0.20.5' );
+	return { opened => $opened, node => $nodes->{'10.0.20.5'}, calls => $calls, said => \@said, asked => $asked,
+		resets_at_prompt => resets_sent($calls) - $before };
+}
+
+subtest '_manual_unseal_node retries the reset of the kit round it left' => sub {
+	my $r = kit_round_prompt( reset_fails => 1, typed => [@GOOD] );
+	is( $r->{resets_at_prompt}, 1, 'tries the reset again at the prompt' );
+	is( $r->{opened}, 1, 'opens the node' );
+	is( $r->{asked}, 3, 'needs exactly the threshold of typed keys' );
+	ok( !( grep {/earlier entry/} @{ $r->{said} } ), 'never calls the round an earlier entry' );
+	is( leaked( $r->{calls}, $r->{said}, @GOOD, @STALE ), 0, 'no key reaches argv, a reset body, or the output' );
+};
+
+subtest '_manual_unseal_node names the kit round it could not discard' => sub {
+	my $r = kit_round_prompt( reset_fails => 2 );
+	is( $r->{resets_at_prompt}, 1, 'tries the reset again at the prompt' );
+	is( $r->{node}{progress}, 2, 'the round is still there' );
+	ok( ( grep {/keys this run sent/} @{ $r->{said} } ), 'says the round holds keys this run sent' );
+	ok( !( grep {/earlier entry/} @{ $r->{said} } ), 'never calls the round an earlier entry' );
+};
+
+subtest '_manual_unseal_node leaves a round that replaced the kit round' => sub {
+	my $r = kit_round_prompt(
+		reset_fails => 1,
+		between     => sub {
+			my ($n) = @_;
+			@$n{qw(round progress nonce)} = ( ['otherholdershare'], 1, 'another-holders-round' );
+		},
+	);
+	is( $r->{resets_at_prompt}, 0, 'sends no reset at the prompt' );
+	is( $r->{node}{progress}, 1, 'keeps the other round' );
+	ok( ( grep {/earlier entry/} @{ $r->{said} } ), 'calls it an earlier entry' );
+};
+
+subtest '_manual_unseal_node sends no reset when the kit round was never named' => sub {
+	my @said;
+	no strict 'refs';
+	no warnings 'redefine', 'once';
+	local *Genesis::Hook::Addon::Openbao::Unseal::info = sub { my $f = shift // ''; push @said, @_ ? sprintf( $f, @_ ) : $f };
+	local *Genesis::Hook::Addon::Openbao::Unseal::prompt_for_password = sub {''};
+	# The node records each stored key, and every answer is lost.
+	my ( $node, $calls ) = one_node( on_key => sub {
+		my ($n) = @_;
+		@$n{qw(progress nonce)} = ( $n->{progress} + 1, 'the-kits-round' );
+		return ( '', 28 );
+	} );
+	my $self = build_self();
+	is( $self->_submit_keys_to_node( '10.0.20.5', [ @STALE[ 0, 1 ] ] ), 0, 'the stored keys fail' );
+	$self->_manual_unseal_node( $self->env, '10.0.20.5' );
+
+	is( resets_sent($calls), 0, 'sends no reset' );
+	ok( ( grep {/may hold keys this run sent/} @said ), 'says the round may hold keys this run sent' );
+	ok( !( grep {/earlier entry/} @said ), 'never calls the round an earlier entry' );
 };
 
 # --- _unseal_node: per-node orchestration ----------------------------------------

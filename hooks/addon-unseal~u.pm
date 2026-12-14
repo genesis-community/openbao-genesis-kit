@@ -265,7 +265,9 @@ sub _node_sealed {
 # supplies itself, stored, handed over by pre-deploy, or collected in full
 # by init, so they start a round of their own, and keys that leave the node
 # sealed take their partial round with them, as _reset_unseal_round
-# describes. Returns 1/0.
+# describes. When that reset does not go through, the round's nonce, or ''
+# when no answer named one, is kept in kit_round for the node, so the
+# prompt can try once more and say whose keys the round holds. Returns 1/0.
 sub _submit_keys_to_node {
 	my ($self, $ip, $keys) = @_;
 	return 0 unless $keys && @$keys;
@@ -282,7 +284,8 @@ sub _submit_keys_to_node {
 
 	my $final = $self->_node_sealed($ip);
 	return 1 if defined($final) && !$final;
-	$self->_reset_unseal_round($ip, $nonce) if defined $nonce;
+	my $cleared = defined($nonce) ? $self->_reset_unseal_round($ip, $nonce) : 0;
+	$self->{kit_round}{$ip} = $nonce // '' unless $cleared;
 	return 0;
 }
 # }}}
@@ -426,7 +429,11 @@ sub _unseal_request {
 # person types. When the node already holds a partial round, the prompt
 # says how far it is and the typed keys continue it, and a typed round that
 # falls short is kept, so holders who each run the addon with one share add
-# up. Returns 1 when the node ends up unsealed.
+# up. The one reset here is around the kit's own keys. When this run's
+# stored or handed-over keys left a round that could not be discarded, it
+# is tried once more, matched to that round's nonce, and if the round is
+# still there the prompt says it holds keys this run sent. Returns 1 when
+# the node ends up unsealed.
 sub _manual_unseal_node {
 	my ($self, $env, $ip) = @_;
 	my $status = $self->_seal_status($ip);
@@ -434,10 +441,21 @@ sub _manual_unseal_node {
 		info("  #R{x} Could not read seal status from $ip for manual unseal");
 		return 0;
 	}
+	my $kit_round = delete $self->{kit_round}{$ip};
+	$status = $self->_seal_status($ip) // $status
+		if defined($kit_round) && length($kit_round) && $self->_reset_unseal_round($ip, $kit_round);
 	my $threshold = _whole($status->{t}) || 3;
 	my $held      = _whole($status->{progress});
-	info("  The node at %s holds %d of %d keys from an earlier entry, and the keys typed here add to them.", $ip, $held, $threshold)
-		if $status->{sealed} && $held;
+	if ($status->{sealed} && $held) {
+		my $after = "Keys typed here add to that round, so if one of those keys is stale the round fails when it fills, and a full threshold is needed after that.";
+		if (defined($kit_round) && length($kit_round) && ($status->{nonce} // '') eq $kit_round) {
+			info("  #Y{!} The node at %s holds %d of %d keys this run sent, which did not open it and which the kit could not discard. %s", $ip, $held, $threshold, $after);
+		} elsif (defined($kit_round) && !length($kit_round)) {
+			info("  #Y{!} The node at %s holds %d of %d keys, and the round may hold keys this run sent, which did not open it. %s", $ip, $held, $threshold, $after);
+		} else {
+			info("  The node at %s holds %d of %d keys from an earlier entry, and the keys typed here add to them.", $ip, $held, $threshold);
+		}
+	}
 	info("  Enter the unseal keys for the node at $ip ($threshold needed, input is hidden):");
 	my $attempts = 0;
 	while ($attempts < $threshold + 2) {
