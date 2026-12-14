@@ -588,6 +588,8 @@ subtest 'pre-deploy refuses an initialized cluster with only a handoff record ou
 		like( $r->{text}, qr/Refusing to deploy/, "says it refuses ($label)" );
 		like( $r->{text}, qr{only a handoff record at /secret/lab/openbao/vault/seal/handoff}, "names the record ($label)" );
 		like( $r->{text}, qr/params\.seal_holders is not set/, "says holder mode is off ($label)" );
+		like( $r->{text}, qr/so nothing would unseal it, and a deploy would leave every node sealed/, "says what a deploy would do ($label)" );
+		unlike( $r->{text}, qr/nothing unseals the cluster after deployment/, "promises nothing after a deploy it refuses ($label)" );
 		like( $r->{text}, qr/OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes/, "names the override ($label)" );
 	}
 	local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
@@ -1193,6 +1195,9 @@ subtest 'pre-deploy hands on no plain keys when a handoff record is also there' 
 		like( $r->{text}, $goes ? qr/\A(?!.*Refusing)/s : qr/Refusing to deploy/, ( $goes ? 'does not refuse' : 'says it refuses' ) . " ($state)" );
 		ok( !-e $r->{file}, "writes no key file ($state)" );
 		like( $r->{text}, qr/earlier cluster/, "says one copy belongs to an earlier cluster ($state)" );
+		like( $r->{text}, $goes ? qr/hands no keys to the unseal after deployment/ : qr/so nothing would unseal it, and a deploy would leave every node sealed/,
+			( $goes ? 'says no key goes to the unseal' : 'says what a deploy would do' ) . " ($state)" );
+		unlike( $r->{text}, qr/after deployment|seal holders or an operator/, "promises nothing after a deploy it refuses ($state)" ) unless $goes;
 		like( $r->{text}, qr{safe -T mgmt-vault move -d secret/lab/openbao/vault/seal/keys secret/lab/openbao/vault/seal/keys-retired},
 			"names the move that retires the plain copy ($state)" );
 		like( $r->{text}, qr{safe -T mgmt-vault move -d secret/lab/openbao/vault/seal/handoff secret/lab/openbao/vault/seal/handoff-retired},
@@ -1207,9 +1212,12 @@ subtest 'pre-deploy hands on no plain keys when the handoff check does not finis
 	like( $r->{text}, qr/could not check/, 'says the check did not finish' );
 	is( $r->{rc}, 0, 'refuses outside holder mode, since every node would end sealed' );
 	like( $r->{text}, qr/Refusing to deploy/, 'says it refuses' );
+	like( $r->{text}, qr/so nothing would unseal it, and a deploy would leave every node sealed/, 'says what a deploy would do' );
+	unlike( $r->{text}, qr/after deployment/, 'promises nothing after a deploy it refuses' );
 	$r = predeploy_cluster( label => 'beside-denied-holders', health => { '10.0.20.5' => $OPEN }, data => {%PLAIN}, deny_handoff => 1,
 		holders => $HOLDERS );
 	is( $r->{rc}, 1, 'goes ahead in holder mode' );
+	like( $r->{text}, qr/hands none of them to the unseal after deployment/, 'says no key goes to the unseal in holder mode' );
 	ok( !-e $r->{file}, 'still writes no key file in holder mode' );
 	{
 		local $ENV{OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY} = 'yes';
