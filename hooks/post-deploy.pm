@@ -683,7 +683,10 @@ sub _no_key_reason {
 		# reached them, and the same keys may still open them.
 		return "had $keys, but no node answered while it unsealed, so no key reached a node"
 			if defined($outcome->{answered}) && !$outcome->{answered};
-		return "gave every node $keys, and no node opened with them";
+		# Keys that init made a moment ago are this cluster's. A stored copy
+		# that opens nothing may be one an earlier cluster left.
+		return "gave every node $keys, and no node opened with them"
+			. (($outcome->{origin} // '') eq 'init' ? '' : ', so they may belong to an earlier cluster');
 	}
 	return sprintf('used no unseal key, because the deploying vault holds both unseal keys at %s and a handoff record at %s. '.
 		'One of them belongs to an earlier cluster, and the kit cannot tell which', $path, $outcome->{handoff})

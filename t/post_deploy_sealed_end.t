@@ -319,6 +319,7 @@ subtest 'a deploy fails when the handed keys open no node' => sub {
 	my $r = deploy( nodes => {%SEALED}, keys => \@OLD );
 	ok( !$r->{rc}, 'fails' );
 	like( $r->{text}, qr/3 unseal keys that pre-deploy handed over, and no node opened/, 'says the keys it used opened nothing' );
+	like( $r->{text}, qr/no node opened with them, so they may belong to an earlier cluster/, 'says the keys may be an earlier cluster\'s' );
 	is( $r->{unseals}, 1, 'tries the unseal once' );
 	like( $r->{text}, qr/genesis lab-openbao do unseal/, 'names genesis <env> do unseal' );
 	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
@@ -330,6 +331,7 @@ subtest 'a deploy fails when the shares init made open no node, and says init ma
 	ok( !$r->{rc}, 'fails' );
 	like( $r->{text}, qr/gave every node the 3 unseal keys that init made, and no node opened/, 'says init made the keys it used' );
 	unlike( $r->{text}, qr/pre-deploy handed over/, 'does not say pre-deploy handed them over' );
+	unlike( $r->{text}, qr/earlier cluster/, 'does not call keys that init just made an earlier cluster\'s' );
 	is( $r->{unseals}, 1, 'tries the unseal once' );
 	is( $r->{leaked}, 0, 'never says or passes on argv a key' );
 };
@@ -513,10 +515,10 @@ subtest 'the sealed end says why for every key outcome, naming no key' => sub {
 	my $keys    = '/secret/lab/openbao/vault/seal/keys';
 	my $handoff = '/secret/lab/openbao/vault/seal/handoff';
 	my $why     = \&Genesis::Hook::PostDeploy::Openbao::_no_key_reason;
-	like( $why->( { source => 'handed', count => 3 } ), qr/^gave every node the 3 unseal keys that pre-deploy handed over, and no node opened/, 'handed keys' );
+	like( $why->( { source => 'handed', count => 3 } ), qr/^gave every node the 3 unseal keys that pre-deploy handed over, and no node opened with them, so they may belong to an earlier cluster$/, 'handed keys' );
 	like( $why->( { source => 'handed', count => 3, origin => 'pre-deploy' } ), qr/^gave every node the 3 unseal keys that pre-deploy handed over, and no node opened/, 'keys from pre-deploy' );
-	like( $why->( { source => 'handed', count => 5, origin => 'init' } ), qr/^gave every node the 5 unseal keys that init made, and no node opened/, 'keys from init' );
-	like( $why->( { source => 'backup', count => 2, path => $keys } ), qr/^gave every node the 2 unseal keys at \Q$keys\E, and no node opened/, 'backup keys' );
+	like( $why->( { source => 'handed', count => 5, origin => 'init' } ), qr/^gave every node the 5 unseal keys that init made, and no node opened with them$/, 'keys from init' );
+	like( $why->( { source => 'backup', count => 2, path => $keys } ), qr/^gave every node the 2 unseal keys at \Q$keys\E, and no node opened with them, so they may belong to an earlier cluster$/, 'backup keys' );
 	like( $why->( { source => 'backup', count => 2, path => $keys, answered => 1 } ), qr/^gave every node the 2 unseal keys at \Q$keys\E, and no node opened/,
 		'backup keys that a node answered' );
 	like( $why->( { source => 'backup', count => 2, path => $keys, answered => 0 } ),
