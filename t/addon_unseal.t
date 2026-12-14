@@ -616,6 +616,48 @@ subtest 'a threshold that is not a whole number is never printed' => sub {
 	is( scalar( grep { /HASH\(|odd/ } @said ), 0, 'prints nothing from the threshold field' );
 };
 
+# one_node - a sealed node with threshold 3 behind a run() stub.  on_key
+# answers each key, and may change the node's round, which the stub's
+# seal-status and reset then report.  Returns the node and the run() calls.
+sub one_node {
+	my (%o) = @_;
+	my $node = { progress => $o{progress} // 0, nonce => $o{nonce} // '', resets => 0, keys => 0 };
+	my $calls = install_run( sub {
+		my ( $cmd, $opts ) = @_;
+		my $status = sub {
+			return ( JSON::PP::encode_json( { sealed => JSON::PP::true, t => 3, progress => $node->{progress}, nonce => $node->{nonce} } ), 0 );
+		};
+		return $o{on_status} ? $o{on_status}->( $node, $status ) : $status->() if $cmd =~ m{sys/seal-status};
+		if ( $cmd =~ m{sys/unseal} ) {
+			if ( ( $opts->{stdin} // '' ) =~ /"reset"/ ) {
+				return $o{on_reset}->($node) if $o{on_reset};
+				$node->{resets}++;
+				@$node{qw(progress nonce)} = ( 0, '' );
+				return $status->();
+			}
+			$node->{keys}++;
+			return $o{on_key}->( $node, $status );
+		}
+		return ( '', 0 );
+	} );
+	return ( $node, $calls );
+}
+
+subtest '_submit_keys_to_node keeps a round when no answer named one' => sub {
+	# Every key times out, and another holder starts a round meanwhile.
+	my ( $node, $calls ) = one_node( on_key => sub {
+		my ($n) = @_;
+		@$n{qw(progress nonce)} = ( 1, 'another-holders-round' );
+		return ( '', 28 );
+	} );
+	my $self = build_self();
+
+	is( $self->_submit_keys_to_node( '10.0.20.5', [@GOOD] ), 0, 'reports failure' );
+	is( $node->{keys}, 3, 'tries every key' );
+	is( $node->{resets}, 0, 'sends no reset after the keys' );
+	is( $node->{progress}, 1, 'keeps the other round' );
+};
+
 # --- _manual_unseal_node ---------------------------------------------------------
 
 subtest '_manual_unseal_node prompts and submits keys to the node itself' => sub {

@@ -282,7 +282,7 @@ sub _submit_keys_to_node {
 
 	my $final = $self->_node_sealed($ip);
 	return 1 if defined($final) && !$final;
-	$self->_reset_unseal_round($ip, $nonce);
+	$self->_reset_unseal_round($ip, $nonce) if defined $nonce;
 	return 0;
 }
 # }}}
@@ -297,11 +297,14 @@ sub _submit_keys_to_node {
 # sys/unseal for a reset only when the node is sealed and holds a partial
 # round. Keys a person types are never reset around. An unsealed node,
 # and a node finishing a round that a key completed, report no progress and
-# are left alone. Given the nonce of the round the keys went into, the
-# round is discarded only while it is still that round, so a round started
-# since then is kept. The server's reset takes no nonce, so a key that
-# lands between the status read and the reset is discarded with the round,
-# and two runs at once against one node can undo each other's round. A
+# are left alone. After a set, the reset needs the nonce of the round the
+# keys went into, and the round is discarded only while it is still that
+# round, so a round started since then is kept. When no answer named a
+# round, no reset follows the set, and the reset before the kit's next set
+# of keys clears any round these keys left. The server's reset takes no
+# nonce, so a key that lands between the status read and the reset is
+# discarded with the round, and two runs at once against one node can undo
+# each other's round. A
 # reset that fails or is refused is reported and never stops the unseal.
 # The body carries no key. Returns 1 when a round was discarded.
 sub _reset_unseal_round {
