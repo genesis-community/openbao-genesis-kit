@@ -15,7 +15,7 @@ workflows (init, seal, unseal, target, auth) work unchanged.
 
 ## Version Compatibility
 
-This kit requires Genesis 3.2.0 or higher. This is the development build of version 1.3.0, and the last release is 1.2.0.
+This kit requires Genesis 3.2.0 or higher, built from the v3.2.x-dev branch at or after commit 3881533f, because no v3.2.0 tag exists yet and the release candidate tags fail the version check. This is version 2.0.0, and the last release before it was 1.2.0.
 
 Two later Genesis commits matter to this kit, and no tagged Genesis release carries both of them yet, so the 3.2.0 check cannot prove they are there. The first is 3881533f, which makes Genesis unseal every node of a self-hosted vault cluster after a deploy, before it writes exodus data. The 3.2.0 build on our bastions, 26377daa54, already carries it. Older builds, such as the release candidate tags, run one `safe unseal` instead, which may reach only one node. When this OpenBAO is the vault Genesis deploys it from, pre-deploy leaves the unseal to Genesis only when the running Genesis carries 3881533f, and it checks for the method that commit added. On an older Genesis it refuses to deploy an initialized cluster, and `OPENBAO_DEPLOY_WITHOUT_OUTSIDE_COPY=yes` overrides that refusal. The second is 314a44d0, which lets `run()` keep a command's output out of the trace. The kit asks for that and also sets `redact_output` and `redact_stderr`, but the builds do not honor the same options. Genesis 3.2.0 honors `redact_output` only, and it writes a command's stderr to the trace whatever the options say. Later builds without 314a44d0 honor both options. A build with 314a44d0 honors neither, and it keeps both streams out of the trace when a run asks for `redact`. The kit therefore passes shares only on stdout and stdin, never on stderr, so no share reaches the trace on any of these builds. The version check moves to the first release that carries both commits.
 
@@ -224,7 +224,7 @@ Environments that earlier kit versions initialized keep a plain copy at `secret/
 
 1. The tool that moves secrets into this OpenBAO no longer copies `vault/seal/` paths, so no new copy arrives.
 
-2. If this OpenBAO is the secrets vault Genesis deploys it from, the bastion runs a Genesis version that takes unseal shares from the operator. An older Genesis looks for the shares inside the vault before every deploy of it and stops when it finds none.
+2. If this OpenBAO is the secrets vault Genesis deploys it from, the bastion runs a Genesis version that takes unseal shares from the operator. No such build exists yet. Until one does, such a cluster keeps `secret/vault/seal/keys` and skips the removal steps below, because Genesis reads that path inside the cluster before every deploy of it and stops when it finds none.
 
 3. Before we deploy this kit version, we check that the copy outside the cluster, at `<secrets_base>vault/seal/keys` in the deploying vault, matches the in-cluster copy. The comparison uses digests and prints only `matches` or `differs`, never a value or a digest. Here `<deploying>` is the `safe` target of the deploying vault, and `<env>` must already point at a node of this cluster:
 
@@ -377,6 +377,17 @@ An environment that this kit version initializes has no share inside its OpenBAO
 After a successful deploy, post-deploy creates a read-only `doomsday` AppRole in OpenBAO, so that a Doomsday deployment can scan it for certificates. Every deploy issues a new secret ID and destroys the earlier ones, and it stores `doomsday_approle_id`, `doomsday_approle_secret`, and `doomsday_approle_secret_accessor` in this environment's exodus data in the deploying vault, the same place the vault kit stores them. The secrets reach `safe` on stdin and never appear on a command line.
 
 ## History
+
+Version 2.0.0 requires Genesis 3.2.0, built from v3.2.x-dev at or after
+3881533f, keeps the unseal shares outside the cluster in the deploying vault,
+makes pre-deploy refuse an initialized cluster that has no outside copy, and
+makes post-deploy fail a deploy that leaves the cluster sealed or
+uninitialized. A cluster that is its own deploying vault is the exception to
+those last two rules. It keeps its in-cluster copy until a Genesis build takes
+shares from the operator, pre-deploy hands its unseal to Genesis, and
+post-deploy only warns when it ends sealed. It also adds PGP holder mode, a doomsday
+AppRole, and a `do unseal` that resets stale partial rounds and lets holders
+enter keys in separate runs. See the release notes for what to do on upgrade.
 
 Version 1.2.0 upgrades OpenBao to v2.7.2, a security release, via
 openbao-boshrelease v0.5.0. It sets the Shamir seal for every deployment,

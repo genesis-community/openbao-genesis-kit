@@ -1,4 +1,4 @@
-package Genesis::Hook::PostDeploy::Openbao v1.2.0;
+package Genesis::Hook::PostDeploy::Openbao v2.0.0;
 
 use v5.20;
 use warnings;

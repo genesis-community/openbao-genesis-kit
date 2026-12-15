@@ -1,6 +1,6 @@
 ---
 name:   openbao
-version: 1.3.0-dev
+version: 2.0.0
 
 author:
   - Dennis Bell  <dbell@fivetwenty.io>
