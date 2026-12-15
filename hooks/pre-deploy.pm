@@ -47,7 +47,7 @@ sub perform {
 	my $service = eval { $env->secrets_store->service };
 	my @ips     = $self->_node_ips;
 	my @health  = grep { defined }
-		map { $self->_health(Genesis::Hook::Openbao::SealCustody::node_url($_)) } @ips;
+		map { $self->_health(Genesis::Hook::_seal_custody::Openbao::node_url($_)) } @ips;
 	my $initialized = grep { _true($_->{initialized}) } @health;
 	my $unsealed    = grep { _true($_->{initialized}) && defined($_->{sealed}) && !_true($_->{sealed}) } @health;
 
@@ -116,7 +116,7 @@ sub perform {
 
 		my $setting = eval { $env->lookup('genesis.unseal_vault_after_deploy', undef) };
 		my $url     = (eval { $service->url }) // 'the deploying vault';
-		my $off     = defined($setting) && !Genesis::Hook::Openbao::SealCustody::_true($setting);
+		my $off     = defined($setting) && !Genesis::Hook::_seal_custody::Openbao::_true($setting);
 		return $self->_refuse(
 			'this cluster is initialized, the deploying vault is this OpenBAO, and Genesis will not unseal it after the deploy',
 			$off
@@ -152,7 +152,7 @@ sub perform {
 	my $path = defined($base) ? $base . 'vault/seal/keys' : undef;
 	my ($data, $failed) = defined($path) ? $self->_read_secret($service, $path) : ();
 	return $self->_refuse_unread($path, $failed, $state) if $failed && $state ne 'fresh';
-	my $report = Genesis::Hook::Openbao::SealCustody::seal_key_report($data);
+	my $report = Genesis::Hook::_seal_custody::Openbao::seal_key_report($data);
 	my $keys   = $report->{keys};
 	info(
 		'[[  - #Yr{#@{!} warning} >>%s at %s cannot unseal anything, because its value is empty or not a key',
@@ -168,7 +168,7 @@ sub perform {
 		# cluster before any holder is asked, and the holders or an operator
 		# unseal it. A check that does not finish may hide a record.
 		my $handoff = $base . 'vault/seal/handoff';
-		my ($beside, $beside_failed) = Genesis::Hook::Openbao::SealCustody::secret_exists($service, $handoff);
+		my ($beside, $beside_failed) = Genesis::Hook::_seal_custody::Openbao::secret_exists($service, $handoff);
 		return $self->_refuse_unless_holders($state, sprintf(
 			'the kit could not check for a handoff record at %s, because %s. A record there would mean the keys at '.
 			'%s belong to an earlier cluster',
@@ -182,8 +182,8 @@ sub perform {
 				$path, $handoff
 			), 'so it hands no keys to the unseal after deployment, and the seal holders or an operator unseal the cluster', [
 				'Retire the earlier cluster\'s copy, keeping every version, with #G{%s} or #G{%s}.',
-				Genesis::Hook::Openbao::SealCustody::retire_command($target, $path),
-				Genesis::Hook::Openbao::SealCustody::retire_command($target, $handoff)
+				Genesis::Hook::_seal_custody::Openbao::retire_command($target, $path),
+				Genesis::Hook::_seal_custody::Openbao::retire_command($target, $handoff)
 			]);
 		}
 
@@ -206,7 +206,7 @@ sub perform {
 			# cluster. Only digests are compared, and none is printed.
 			my $source = $self->_in_cluster_copy;
 			if ($source->{status} eq 'present') {
-				my @stale = Genesis::Hook::Openbao::SealCustody::unmatched_keys($data, $source->{digests});
+				my @stale = Genesis::Hook::_seal_custody::Openbao::unmatched_keys($data, $source->{digests});
 				return $self->_refuse_without_outside_copy($base, $service, $unsealed,
 					sprintf('%s in the copy at %s %s not match any key in the cluster\'s own copy at secret/vault/seal/keys',
 						join(', ', @stale), $path, @stale == 1 ? 'does' : 'do'),
@@ -332,7 +332,7 @@ sub _holder_mode {
 # never repeated, so no part of a secret or token can reach the terminal.
 sub _read_secret {
 	my ($self, $service, $path) = @_;
-	return Genesis::Hook::Openbao::SealCustody::read_secret($service, $path);
+	return Genesis::Hook::_seal_custody::Openbao::read_secret($service, $path);
 }
 # }}}
 
@@ -366,7 +366,7 @@ sub _refuse_without_outside_copy {
 	return $self->_refuse($why) if _overridden();
 
 	my $dest = defined($base) ? $base : "secret/$env_name/openbao/";
-	$dest = Genesis::Hook::Openbao::SealCustody::safe_path($dest);
+	$dest = Genesis::Hook::_seal_custody::Openbao::safe_path($dest);
 	my $target = (eval { $service->name } // '') || '<deploying-vault-target>';
 	# Printed as lines of at most 78 columns, joined with a continuation, so
 	# the paste survives a terminal. The names and the path are set once on
@@ -450,18 +450,18 @@ sub _in_cluster_copy {
 	my $result = $self->{in_cluster_copy} = { status => 'unverified' };
 	return $result unless $target;
 
-	my $target_id = Genesis::Hook::Openbao::SealCustody::_cluster_id(
-		$self->_health(Genesis::Hook::Openbao::SealCustody::url_base(scalar(eval { $target->url })))
+	my $target_id = Genesis::Hook::_seal_custody::Openbao::_cluster_id(
+		$self->_health(Genesis::Hook::_seal_custody::Openbao::url_base(scalar(eval { $target->url })))
 	);
 	my ($node_id) = grep { defined }
-		map { Genesis::Hook::Openbao::SealCustody::_cluster_id($self->_health(Genesis::Hook::Openbao::SealCustody::node_url($_))) }
+		map { Genesis::Hook::_seal_custody::Openbao::_cluster_id($self->_health(Genesis::Hook::_seal_custody::Openbao::node_url($_))) }
 		$self->_node_ips;
 	return $result unless defined($target_id) && defined($node_id);
 	return $self->{in_cluster_copy} = { status => 'elsewhere' } unless $target_id eq $node_id;
 
 	my ($data, $failed) = $self->_read_secret($target, 'secret/vault/seal/keys');
 	return $self->{in_cluster_copy} = { status => 'unreadable', failed => $failed } if $failed;
-	my $digests = Genesis::Hook::Openbao::SealCustody::share_digests($data);
+	my $digests = Genesis::Hook::_seal_custody::Openbao::share_digests($data);
 	undef $data;
 	return $self->{in_cluster_copy} = %$digests
 		? { status => 'present', digests => $digests }
@@ -487,7 +487,7 @@ sub _true {
 # _deploying_vault_is_cluster - 1, 0, or undef, as SealCustody decides {{{
 sub _deploying_vault_is_cluster {
 	my ($self, $service) = @_;
-	return Genesis::Hook::Openbao::SealCustody::deploying_vault_is_cluster(
+	return Genesis::Hook::_seal_custody::Openbao::deploying_vault_is_cluster(
 		$self->env, scalar(eval { $service->url }),
 		nodes       => [ $self->_node_ips ],
 		vault_nodes => [ $service->can('nodes') ? eval { $service->nodes } : () ],
@@ -502,7 +502,7 @@ sub _deploying_vault_is_cluster {
 sub _threshold {
 	my ($self, @ips) = @_;
 	for my $ip (@ips) {
-		my $status = $self->_get_json(Genesis::Hook::Openbao::SealCustody::node_url($ip) . '/v1/sys/seal-status');
+		my $status = $self->_get_json(Genesis::Hook::_seal_custody::Openbao::node_url($ip) . '/v1/sys/seal-status');
 		next unless ref($status) eq 'HASH' && _true($status->{initialized});
 		my $t = $status->{t};
 		return 0 + $t if defined($t) && !ref($t) && $t =~ /\A[0-9]+\z/ && $t >= 1;
@@ -527,7 +527,7 @@ sub _deployed_before {
 	if (ref($vault) && !$vault->can('read_flattened_secret')) {
 		my $path = eval { $env->exodus_mount . $env->exodus_slug };
 		return undef unless defined $path;
-		my ($exists) = Genesis::Hook::Openbao::SealCustody::secret_exists($vault, $path);
+		my ($exists) = Genesis::Hook::_seal_custody::Openbao::secret_exists($vault, $path);
 		return $exists;
 	}
 	return undef unless $env->can('exodus_lookup');
@@ -540,7 +540,7 @@ sub _deployed_before {
 # _genesis_unseals - whether Genesis core unseals this cluster after the deploy {{{
 sub _genesis_unseals {
 	my ($self, $service) = @_;
-	return Genesis::Hook::Openbao::SealCustody::genesis_unseals_after_deploy(
+	return Genesis::Hook::_seal_custody::Openbao::genesis_unseals_after_deploy(
 		$self->env, scalar(eval { $service->url }),
 		nodes       => [ $self->_node_ips ],
 		vault_nodes => [ $service->can('nodes') ? eval { $service->nodes } : () ],
@@ -564,7 +564,7 @@ sub _genesis_unseals_every_node {
 # _node_ips - the static IPs of this cluster's nodes, from the manifest {{{
 sub _node_ips {
 	my ($self) = @_;
-	return Genesis::Hook::Openbao::SealCustody::static_ips(
+	return Genesis::Hook::_seal_custody::Openbao::static_ips(
 		scalar(eval { $self->env->manifest_lookup('instance_groups', []) })
 	);
 }

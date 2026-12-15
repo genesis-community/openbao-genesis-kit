@@ -1,4 +1,4 @@
-package Genesis::Hook::Openbao::SealCustody;
+package Genesis::Hook::_seal_custody::Openbao;
 
 # Shared rules for where this kit's unseal shares live.  The hooks load it
 # with: require(dirname(__FILE__) . '/_seal_custody.pm');

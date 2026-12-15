@@ -55,7 +55,7 @@ sub perform {
 
 	my $holders   = $env->lookup('params.seal_holders');
 	my $threshold = $env->lookup('params.seal_threshold');
-	if ( my @errors = Genesis::Hook::Openbao::SealCustody::seal_holder_errors( $holders, $threshold ) ) {
+	if ( my @errors = Genesis::Hook::_seal_custody::Openbao::seal_holder_errors( $holders, $threshold ) ) {
 		info("#R{Refusing to initialize OpenBAO:} the seal holder params are not usable.");
 		info( "  - %s", $_ ) for @errors;
 		return $self->done(0);
@@ -106,7 +106,7 @@ sub perform {
 	# checks that target before every command, so a sealed cluster there
 	# stops the next one, the do unseal printed below among them.
 	my $fallback = eval { $provider->name };
-	my ( $target_rc, $current ) = Genesis::Hook::Openbao::SealCustody::name_target(
+	my ( $target_rc, $current ) = Genesis::Hook::_seal_custody::Openbao::name_target(
 		sub { run(@_) }, $env->name, "https://$ip", $fallback
 	);
 	if ( $target_rc != 0 ) {
@@ -118,7 +118,7 @@ sub perform {
 		unless defined $current;
 
 	return $holder_mode
-		? $self->_init_holders( $ip, $provider, $dest, $holders, Genesis::Hook::Openbao::SealCustody::seal_threshold($threshold) )
+		? $self->_init_holders( $ip, $provider, $dest, $holders, Genesis::Hook::_seal_custody::Openbao::seal_threshold($threshold) )
 		: $self->_init_default( $ip, $provider, $dest );
 }
 
@@ -170,7 +170,7 @@ sub _deploying_vault_ready {
 	}
 	my $url = eval { $provider->url } // 'the deploying vault';
 
-	my $is_cluster = Genesis::Hook::Openbao::SealCustody::deploying_vault_is_cluster(
+	my $is_cluster = Genesis::Hook::_seal_custody::Openbao::deploying_vault_is_cluster(
 		$self->env, scalar( eval { $provider->url } ),
 		nodes  => [ @{ $nodes // [] } ],
 		health => sub { $self->_health_at(@_) },
@@ -198,7 +198,7 @@ sub _deploying_vault_ready {
 	my @paths = ( $dest, grep { $_ ne $dest } map { $base . "vault/seal/$_" } qw/keys handoff/ );
 	my @held;
 	for my $path (@paths) {
-		my ( $exists, $failed ) = Genesis::Hook::Openbao::SealCustody::secret_exists( $provider, $path );
+		my ( $exists, $failed ) = Genesis::Hook::_seal_custody::Openbao::secret_exists( $provider, $path );
 		return $self->_refuse(
 			"could not check #C{$path} in the deploying vault at #M{$url}, because "
 			. ( $failed eq 'denied' ? 'the vault denied the read' : 'the check did not finish' )
@@ -209,7 +209,7 @@ sub _deploying_vault_ready {
 	}
 	if (@held) {
 		my $target = eval { $provider->name };
-		my @moves  = map { '#G{' . Genesis::Hook::Openbao::SealCustody::retire_command( $target, $_ ) . '}' } @held;
+		my @moves  = map { '#G{' . Genesis::Hook::_seal_custody::Openbao::retire_command( $target, $_ ) . '}' } @held;
 		return $self->_refuse(
 			"the deploying vault at #M{$url} already holds " . join( ' and ', map {"#C{$_}"} @held )
 			. ". Those may be the only shares of a cluster that still exists, so init will not replace them or make "
@@ -544,7 +544,7 @@ sub _store_shares {
 
 	# Read back out of every Genesis log: Genesis's own get can trace the
 	# parsed secret.
-	my ($back) = Genesis::Hook::Openbao::SealCustody::read_secret( $provider, $path );
+	my ($back) = Genesis::Hook::_seal_custody::Openbao::read_secret( $provider, $path );
 	for my $i ( 0 .. $#$shares ) {
 		my $key   = $prefix . ( $i + 1 );
 		my $value = ref($back) eq 'HASH' ? $back->{$key} : undef;

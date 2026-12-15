@@ -49,7 +49,7 @@ sub perform {
   my $threshold = $self->env->lookup('params.seal_threshold');
   if (defined($holders) || defined($threshold)) {
     $self->start_check('seal-holders');
-    my @errors = Genesis::Hook::Openbao::SealCustody::seal_holder_errors($holders, $threshold);
+    my @errors = Genesis::Hook::_seal_custody::Openbao::seal_holder_errors($holders, $threshold);
     if (@errors) {
       $self->check_result('seal-holders', 'failed', join("; ", @errors));
       $ok = 0;

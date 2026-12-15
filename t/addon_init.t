@@ -35,7 +35,7 @@ my @CIPHERS = map {"FAKECIPHER${_}CCCC"} 1 .. 3;
 # No test asks real DNS: no name resolves.
 {
 	no warnings 'redefine', 'once';
-	*Genesis::Hook::Openbao::SealCustody::_lookup_name = sub { return () };
+	*Genesis::Hook::_seal_custody::Openbao::_lookup_name = sub { return () };
 }
 
 # --- mocks -------------------------------------------------------------------

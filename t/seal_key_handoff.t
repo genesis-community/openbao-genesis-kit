@@ -43,7 +43,7 @@ sub share_b64 { require MIME::Base64; MIME::Base64::encode_base64( pack( 'H*', s
 our %DNS = ( 'vault.mgmt.example' => ['10.0.20.6'] );
 {
 	no warnings 'redefine', 'once';
-	*Genesis::Hook::Openbao::SealCustody::_lookup_name = sub { @{ $DNS{ lc $_[0] } // [] } };
+	*Genesis::Hook::_seal_custody::Openbao::_lookup_name = sub { @{ $DNS{ lc $_[0] } // [] } };
 	*Genesis::Hook::PreDeploy::Openbao::run = sub { return ( '', 7, '' ) };
 }
 
@@ -869,10 +869,10 @@ subtest 'seal_key_report takes shares of the lengths OpenBao makes, in hex or ba
 		key11 => 'ab' x 34,                                        # 34 bytes in hex
 		key12 => MIME::Base64::encode_base64( 'c' x 34, '' ),      # 34 bytes in base64
 	);
-	my $r = Genesis::Hook::Openbao::SealCustody::seal_key_report( \%data );
+	my $r = Genesis::Hook::_seal_custody::Openbao::seal_key_report( \%data );
 	is( scalar @{ $r->{keys} }, 4, 'keeps the four shares' );
 	is_deeply( $r->{bad}, [qw/key5 key6 key7 key8 key9 key10 key11 key12/], 'names every other value as unusable' );
-	is( scalar( Genesis::Hook::Openbao::SealCustody::unmatched_keys( \%data, {} ) ), 4,
+	is( scalar( Genesis::Hook::_seal_custody::Openbao::unmatched_keys( \%data, {} ) ), 4,
 		'compares only the shares with another copy' );
 
 	# Forty-four hex letters also make a base64 share of 33 bytes, and that
@@ -880,12 +880,12 @@ subtest 'seal_key_report takes shares of the lengths OpenBao makes, in hex or ba
 	my $b64 = 'deadbeef' x 5 . 'cafe';
 	my $hex = unpack( 'H*', MIME::Base64::decode_base64($b64) );
 	is( length($hex), 66, 'the hex-letter value decodes to a share' );
-	$r = Genesis::Hook::Openbao::SealCustody::seal_key_report( { key1 => $hex, key2 => $b64 } );
+	$r = Genesis::Hook::_seal_custody::Openbao::seal_key_report( { key1 => $hex, key2 => $b64 } );
 	is( scalar @{ $r->{keys} }, 1, 'counts one share given in hex and in hex-letter base64 once' );
-	is( scalar( Genesis::Hook::Openbao::SealCustody::unmatched_keys( { key1 => $b64 },
-		Genesis::Hook::Openbao::SealCustody::share_digests( { key1 => $hex } ) ) ), 0,
+	is( scalar( Genesis::Hook::_seal_custody::Openbao::unmatched_keys( { key1 => $b64 },
+		Genesis::Hook::_seal_custody::Openbao::share_digests( { key1 => $hex } ) ) ), 0,
 		'and matches the hex copy of it' );
-	$r = Genesis::Hook::Openbao::SealCustody::seal_key_report( { key1 => MIME::Base64::encode_base64( 'd' x 31, '' ) } );
+	$r = Genesis::Hook::_seal_custody::Openbao::seal_key_report( { key1 => MIME::Base64::encode_base64( 'd' x 31, '' ) } );
 	is_deeply( $r->{bad}, ['key1'], 'refuses base64 of 31 bytes' );
 };
 
@@ -951,23 +951,23 @@ for my $kind (@VAULT_KINDS) {
 
 	subtest "read_secret tells a denied or failed read from a missing secret ($what)" => sub {
 		my $v = real_vault( $class, $KEYS => $THREE, 'secret/denied' => 'denied', 'secret/failed' => 'failed' );
-		my ( $data, $failed ) = Genesis::Hook::Openbao::SealCustody::read_secret( $v, $KEYS );
+		my ( $data, $failed ) = Genesis::Hook::_seal_custody::Openbao::read_secret( $v, $KEYS );
 		is( ref($data) && scalar( keys %$data ), 3, 'reads a secret that is there' );
 		is( $failed, undef, 'with no failure' );
-		is_deeply( [ Genesis::Hook::Openbao::SealCustody::read_secret( $v, 'secret/nothing' ) ], [ undef, undef ], 'answers undef for nothing stored' );
-		is_deeply( [ Genesis::Hook::Openbao::SealCustody::read_secret( $v, 'secret/denied' ) ], [ undef, 'denied' ], 'says a refused read was denied' );
-		is_deeply( [ Genesis::Hook::Openbao::SealCustody::read_secret( $v, 'secret/failed' ) ], [ undef, 'failed' ], 'says an unanswered read failed' );
-		is_deeply( [ Genesis::Hook::Openbao::SealCustody::secret_exists( $v, $KEYS ) ], [ 1, undef ], 'secret_exists finds the secret' );
-		is_deeply( [ Genesis::Hook::Openbao::SealCustody::secret_exists( $v, 'secret/nothing' ) ], [ 0, undef ], 'secret_exists finds nothing' );
-		is_deeply( [ Genesis::Hook::Openbao::SealCustody::secret_exists( $v, 'secret/denied' ) ], [ undef, 'denied' ], 'secret_exists says denied' );
-		is_deeply( [ Genesis::Hook::Openbao::SealCustody::secret_exists( $v, 'secret/failed' ) ], [ undef, 'failed' ], 'secret_exists says failed' );
+		is_deeply( [ Genesis::Hook::_seal_custody::Openbao::read_secret( $v, 'secret/nothing' ) ], [ undef, undef ], 'answers undef for nothing stored' );
+		is_deeply( [ Genesis::Hook::_seal_custody::Openbao::read_secret( $v, 'secret/denied' ) ], [ undef, 'denied' ], 'says a refused read was denied' );
+		is_deeply( [ Genesis::Hook::_seal_custody::Openbao::read_secret( $v, 'secret/failed' ) ], [ undef, 'failed' ], 'says an unanswered read failed' );
+		is_deeply( [ Genesis::Hook::_seal_custody::Openbao::secret_exists( $v, $KEYS ) ], [ 1, undef ], 'secret_exists finds the secret' );
+		is_deeply( [ Genesis::Hook::_seal_custody::Openbao::secret_exists( $v, 'secret/nothing' ) ], [ 0, undef ], 'secret_exists finds nothing' );
+		is_deeply( [ Genesis::Hook::_seal_custody::Openbao::secret_exists( $v, 'secret/denied' ) ], [ undef, 'denied' ], 'secret_exists says denied' );
+		is_deeply( [ Genesis::Hook::_seal_custody::Openbao::secret_exists( $v, 'secret/failed' ) ], [ undef, 'failed' ], 'secret_exists says failed' );
 		FakeSafe::stop();
 	};
 
 	subtest "read_secret reads a path that holds a colon ($what)" => sub {
 		my $odd = 'secret/lab/open:bao/vault/seal/keys';
 		my $v   = real_vault( $class, $odd => $THREE );
-		my ( $data, $failed ) = Genesis::Hook::Openbao::SealCustody::read_secret( $v, $odd );
+		my ( $data, $failed ) = Genesis::Hook::_seal_custody::Openbao::read_secret( $v, $odd );
 		is( ref($data) && scalar( keys %$data ), 3, 'reads the whole secret, not one key of another path' );
 		is( $failed, undef, 'with no failure' );
 		FakeSafe::stop();
@@ -975,14 +975,14 @@ for my $kind (@VAULT_KINDS) {
 
 	subtest "read_secret says a read failed when safe exists finds an empty secret ($what)" => sub {
 		my $v = real_vault( $class, $KEYS => { data => {} } );
-		is_deeply( [ Genesis::Hook::Openbao::SealCustody::read_secret( $v, $KEYS ) ], [ undef, 'failed' ],
+		is_deeply( [ Genesis::Hook::_seal_custody::Openbao::read_secret( $v, $KEYS ) ], [ undef, 'failed' ],
 			'an empty answer for a secret that is there is never nothing stored' );
 		FakeSafe::stop();
 	};
 
 	subtest "read_secret says a read failed when the secret is there but get answers nothing ($what)" => sub {
 		my $v = real_vault( $class, $KEYS => 'gone' );
-		is_deeply( [ Genesis::Hook::Openbao::SealCustody::read_secret( $v, $KEYS ) ], [ undef, 'failed' ],
+		is_deeply( [ Genesis::Hook::_seal_custody::Openbao::read_secret( $v, $KEYS ) ], [ undef, 'failed' ],
 			'a secret that safe exists found is never read as nothing stored' );
 		FakeSafe::stop();
 	};

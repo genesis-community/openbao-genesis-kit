@@ -32,7 +32,7 @@ my %DNS = (
 
 {
 	no warnings 'redefine';
-	*Genesis::Hook::Openbao::SealCustody::_lookup_name = sub { @{ $DNS{ lc $_[0] } // [] } };
+	*Genesis::Hook::_seal_custody::Openbao::_lookup_name = sub { @{ $DNS{ lc $_[0] } // [] } };
 	*Service::Vault::find_by_target = sub { return () };
 }
 
@@ -51,7 +51,7 @@ package MockTarget { sub new { bless { url => $_[1] }, $_[0] } sub url { $_[0]{u
 package main;
 
 my @NODES = ( '10.0.20.5', '10.0.20.6', '10.0.20.7' );
-sub is_cluster { Genesis::Hook::Openbao::SealCustody::deploying_vault_is_cluster(@_) }
+sub is_cluster { Genesis::Hook::_seal_custody::Openbao::deploying_vault_is_cluster(@_) }
 
 subtest 'a node IP, with a port and in any spelling, is this cluster' => sub {
 	is( is_cluster( MockEnv->new, 'https://10.0.20.5:8200', nodes => \@NODES ), 1, 'a node IP' );
@@ -64,7 +64,7 @@ subtest 'IPv6 addresses compare in canonical form, brackets or not' => sub {
 };
 
 subtest 'node URLs bracket IPv6 addresses once' => sub {
-	my $node_url = \&Genesis::Hook::Openbao::SealCustody::node_url;
+	my $node_url = \&Genesis::Hook::_seal_custody::Openbao::node_url;
 	is( $node_url->('10.0.20.5'),        'https://10.0.20.5',      'IPv4 stays bare' );
 	is( $node_url->('2001:db8::5'),      'https://[2001:db8::5]',  'IPv6 gets brackets' );
 	is( $node_url->('[2001:db8::5]'),    'https://[2001:db8::5]',  'brackets are not doubled' );
@@ -88,7 +88,7 @@ subtest 'the default openbao.bosh domain counts when openbao_domain is unset' =>
 
 subtest 'static IP ranges are expanded' => sub {
 	is_deeply(
-		[ Genesis::Hook::Openbao::SealCustody::static_ips( [ { networks => [ { static_ips => ['10.0.20.5 - 10.0.20.7'] } ] } ] ) ],
+		[ Genesis::Hook::_seal_custody::Openbao::static_ips( [ { networks => [ { static_ips => ['10.0.20.5 - 10.0.20.7'] } ] } ] ) ],
 		[@NODES], 'a range becomes each address'
 	);
 };
@@ -146,7 +146,7 @@ subtest 'it cannot tell when either side has no address' => sub {
 
 # --- genesis_unseals_after_deploy: the rule Genesis core itself applies ---------
 
-sub genesis_unseals { Genesis::Hook::Openbao::SealCustody::genesis_unseals_after_deploy(@_) }
+sub genesis_unseals { Genesis::Hook::_seal_custody::Openbao::genesis_unseals_after_deploy(@_) }
 
 subtest 'Genesis unseals a vault after its deploy only at one of the static IPs' => sub {
 	is( genesis_unseals( MockEnv->new, 'https://10.0.20.5:8200', nodes => \@NODES ), 1, 'a static IP' );

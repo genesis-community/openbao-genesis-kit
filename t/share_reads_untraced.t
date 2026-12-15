@@ -90,10 +90,10 @@ for my $class (qw/Service::Vault OldGenesisVault/) {
 	subtest "reading the shares writes none to the log ($class)" => sub {
 		my $from = mark();
 		my $v    = $vault->( $KEYS => $STORED );
-		my ( $data, $failed ) = Genesis::Hook::Openbao::SealCustody::read_secret( $v, $KEYS );
+		my ( $data, $failed ) = Genesis::Hook::_seal_custody::Openbao::read_secret( $v, $KEYS );
 		ok( ref($data) eq 'HASH' && !grep( { ( $data->{"key$_"} // '' ) ne $SHARES[ $_ - 1 ] } 1 .. 3 ), 'reads every share' );
 		is( $failed, undef, 'with no failure' );
-		is_deeply( [ Genesis::Hook::Openbao::SealCustody::secret_exists( $v, $KEYS ) ], [ 1, undef ], 'finds the secret' );
+		is_deeply( [ Genesis::Hook::_seal_custody::Openbao::secret_exists( $v, $KEYS ) ], [ 1, undef ], 'finds the secret' );
 		( $data, $failed ) = bless( {}, 'Genesis::Hook::PreDeploy::Openbao' )->_read_secret( $v, $KEYS );
 		ok( ref($data) eq 'HASH' && scalar( keys %$data ) == 3, 'the deploy gate reads the shares' );
 		is( leaked($from), 0, 'the log holds no share' );
@@ -113,7 +113,7 @@ for my $class (qw/Service::Vault OldGenesisVault/) {
 	subtest "unseal reads the backup shares without logging one ($class)" => sub {
 		no strict 'refs';
 		no warnings 'redefine', 'once';
-		local *Genesis::Hook::Openbao::SealCustody::_lookup_name = sub { return () };
+		local *Genesis::Hook::_seal_custody::Openbao::_lookup_name = sub { return () };
 		local *Genesis::Hook::Addon::Openbao::Unseal::run         = sub { return ( '', 1 ) };
 		local *Genesis::Hook::Addon::Openbao::Unseal::env         = sub { $_[0]->{env_obj} };
 		local *Genesis::Hook::Addon::Openbao::Unseal::vault       = sub { $_[0]->{vault_obj} };

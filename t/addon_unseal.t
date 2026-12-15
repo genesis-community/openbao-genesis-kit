@@ -118,7 +118,7 @@ sub build_self {
 	# Keep the tests off the real ~/.saferc.
 	*Service::Vault::find_by_target = sub { return () };
 	# Keep the tests off real DNS: no name resolves.
-	*Genesis::Hook::Openbao::SealCustody::_lookup_name = sub { return () };
+	*Genesis::Hook::_seal_custody::Openbao::_lookup_name = sub { return () };
 }
 
 my $NODES = [ { index => 0, ip => '10.0.20.5' } ];

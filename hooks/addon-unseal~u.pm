@@ -250,7 +250,7 @@ sub _node_sealed {
 	my $timeout   = $ENV{TIMEOUT}  // 5;
 
 	my ($out, $rc) = run({ stderr => 0 },
-		"curl -Lsk $curl_opts -m$timeout " . Genesis::Hook::Openbao::SealCustody::node_url($ip) . "/v1/sys/seal-status"
+		"curl -Lsk $curl_opts -m$timeout " . Genesis::Hook::_seal_custody::Openbao::node_url($ip) . "/v1/sys/seal-status"
 	);
 	return undef unless $rc == 0 && $out;
 
@@ -327,7 +327,7 @@ sub _reset_unseal_round {
 	my $timeout   = $ENV{TIMEOUT}  // 5;
 	my @curl_args = ('curl', '-Lsk');
 	push @curl_args, split(' ', $curl_opts) if $curl_opts;
-	push @curl_args, ('-m', $timeout, '-X', 'PUT', '--data-binary', '@-', Genesis::Hook::Openbao::SealCustody::node_url($ip) . '/v1/sys/unseal');
+	push @curl_args, ('-m', $timeout, '-X', 'PUT', '--data-binary', '@-', Genesis::Hook::_seal_custody::Openbao::node_url($ip) . '/v1/sys/unseal');
 
 	my ($out, $rc) = run({ stdin => JSON::PP::encode_json({ reset => JSON::PP::true }), stderr => 0 }, @curl_args);
 	my $answer = $rc == 0 && $out ? eval { JSON::PP::decode_json($out) } : undef;
@@ -413,7 +413,7 @@ sub _unseal_request {
 
 	my @curl_args = ('curl', '-Lsk');
 	push @curl_args, split(' ', $curl_opts) if $curl_opts;
-	push @curl_args, ('-m', $timeout, '-X', 'PUT', '--data-binary', '@-', Genesis::Hook::Openbao::SealCustody::node_url($ip) . '/v1/sys/unseal');
+	push @curl_args, ('-m', $timeout, '-X', 'PUT', '--data-binary', '@-', Genesis::Hook::_seal_custody::Openbao::node_url($ip) . '/v1/sys/unseal');
 
 	my ($out, $rc) = run({ stdin => $body, stderr => 0 }, @curl_args);
 	return undef unless $rc == 0 && $out;
@@ -523,7 +523,7 @@ sub _seal_status {
 	my $curl_opts = $ENV{CURLOPTS} // '';
 	my $timeout   = $ENV{TIMEOUT}  // 5;
 	my ($out, $rc) = run({ stderr => 0 },
-		"curl -Lsk $curl_opts -m$timeout " . Genesis::Hook::Openbao::SealCustody::node_url($ip) . "/v1/sys/seal-status"
+		"curl -Lsk $curl_opts -m$timeout " . Genesis::Hook::_seal_custody::Openbao::node_url($ip) . "/v1/sys/seal-status"
 	);
 	return undef unless $rc == 0 && $out;
 	my $status = eval { JSON::PP::decode_json($out) };
@@ -561,7 +561,7 @@ sub _ensure_secret_mount {
 
 	my $make = "safe -T $name vault secrets enable -path=secret kv-v2";
 	my ($target) = Service::Vault->can('find_by_target') ? eval { Service::Vault->find_by_target($name) } : ();
-	my $target_base = Genesis::Hook::Openbao::SealCustody::url_base(scalar(eval { $target->url }));
+	my $target_base = Genesis::Hook::_seal_custody::Openbao::url_base(scalar(eval { $target->url }));
 	my $target_id   = defined($target_base) ? _cluster_id($self->_health_at($target_base)) : undef;
 	unless (defined($target_id) && defined($node_id) && $target_id eq $node_id) {
 		info("#Y{!} The safe target #C{%s} does not reach this cluster, or could not be checked, so its #C{secret} mount was left alone.", $name);
@@ -659,7 +659,7 @@ sub _load_backup_seal_keys {
 	if ($vault) {
 		# When the kit cannot tell, it reads nothing, because the safe side for
 		# a reader is never to touch what may be an in-cluster copy.
-		my $is_cluster = Genesis::Hook::Openbao::SealCustody::deploying_vault_is_cluster(
+		my $is_cluster = Genesis::Hook::_seal_custody::Openbao::deploying_vault_is_cluster(
 			$self->env, scalar(eval { $vault->url }),
 			nodes  => \@ips,
 			health => sub { $self->_health_at(@_) },
@@ -680,7 +680,7 @@ sub _load_backup_seal_keys {
 	# vault's own get does not do on every Genesis build.
 	my $path = eval { $self->env->secrets_base() . 'vault/seal/keys' };
 	my ($data, $failed) = $vault && $path
-		? Genesis::Hook::Openbao::SealCustody::read_secret($vault, $path)
+		? Genesis::Hook::_seal_custody::Openbao::read_secret($vault, $path)
 		: (undef, undef);
 
 	if ($failed) {
@@ -695,7 +695,7 @@ sub _load_backup_seal_keys {
 		# A handoff record in place of the copy says the seal holders keep
 		# the shares, which the reason for a sealed end should name.
 		my $handoff = $vault && $path ? eval { $self->env->secrets_base() . 'vault/seal/handoff' } : undef;
-		my ($record) = defined($handoff) ? Genesis::Hook::Openbao::SealCustody::secret_exists($vault, $handoff) : ();
+		my ($record) = defined($handoff) ? Genesis::Hook::_seal_custody::Openbao::secret_exists($vault, $handoff) : ();
 		if ($record) {
 			info("The handoff record at #C{%s} says the seal holders keep the shares", $handoff);
 			$self->{key_outcome} = { none => 'handoff_only', path => $path, handoff => $handoff };
@@ -703,7 +703,7 @@ sub _load_backup_seal_keys {
 		return [];
 	}
 
-	my $keys = Genesis::Hook::Openbao::SealCustody::seal_key_values($data);
+	my $keys = Genesis::Hook::_seal_custody::Openbao::seal_key_values($data);
 	return [] if @$keys && !$self->_plain_copy_is_alone($vault, $path);
 	if (@$keys) {
 		info("  #G{+} Found " . scalar(@$keys) . " backup seal key(s) at #C{$path}");
@@ -728,7 +728,7 @@ sub _plain_copy_is_alone {
 	my ($self, $vault, $path) = @_;
 	my $handoff = eval { $self->env->secrets_base() . 'vault/seal/handoff' };
 	my ($beside, $failed) = defined($handoff)
-		? Genesis::Hook::Openbao::SealCustody::secret_exists($vault, $handoff)
+		? Genesis::Hook::_seal_custody::Openbao::secret_exists($vault, $handoff)
 		: (undef, 'failed');
 	return 1 if defined($beside) && !$beside;
 
@@ -740,7 +740,7 @@ sub _plain_copy_is_alone {
 		return 0;
 	}
 	my $target = eval { $vault->name };
-	my @retire = map { Genesis::Hook::Openbao::SealCustody::retire_command($target, $_) } ($path, $handoff);
+	my @retire = map { Genesis::Hook::_seal_custody::Openbao::retire_command($target, $_) } ($path, $handoff);
 	info("#Y{!} The deploying vault holds both backup seal keys at #C{%s} and a handoff record at #C{%s}. "
 		. "One of them belongs to an earlier cluster, and the kit cannot tell which, so it uses neither.", $path, $handoff);
 	info("Retire the earlier cluster's copy, keeping every version, with #G{%s} or #G{%s}.", @retire);
@@ -785,7 +785,7 @@ sub _pause { sleep($_[1]) }
 # _node_health - fetch a single node's sys/health document {{{
 sub _node_health {
 	my ($self, $ip) = @_;
-	return $self->_health_at(Genesis::Hook::Openbao::SealCustody::node_url($ip));
+	return $self->_health_at(Genesis::Hook::_seal_custody::Openbao::node_url($ip));
 }
 
 # _health_at - fetch the sys/health document at a base URL {{{
@@ -828,7 +828,7 @@ sub _unseal_single_target {
 
 	# Without BOSH, the env-name target is the only address this path knows
 	# for the cluster, and it is the one this path unseals.
-	my @target_hosts = grep { defined } map { Genesis::Hook::Openbao::SealCustody::url_host(eval { $_->url }) }
+	my @target_hosts = grep { defined } map { Genesis::Hook::_seal_custody::Openbao::url_host(eval { $_->url }) }
 		(Service::Vault->can('find_by_target') ? eval { Service::Vault->find_by_target($env->name) } : ());
 	my $keys = $self->_resolve_seal_keys([ map { { ip => $_ } } @target_hosts ]);
 

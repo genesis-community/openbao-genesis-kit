@@ -49,7 +49,7 @@ sub fake_safe_targets {
 	return ( $state, $run );
 }
 
-my $name_target = \&Genesis::Hook::Openbao::SealCustody::name_target;
+my $name_target = \&Genesis::Hook::_seal_custody::Openbao::name_target;
 
 subtest 'puts back the target that was current' => sub {
 	my ( $state, $run ) = fake_safe_targets( current => 'ocfp-lab-mgmt', targets => ['ocfp-lab-mgmt'] );

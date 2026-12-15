@@ -17,7 +17,7 @@ use Test::More;
 
 require "$FindBin::Bin/../hooks/check.pm";
 
-my $errors_for = \&Genesis::Hook::Openbao::SealCustody::seal_holder_errors;
+my $errors_for = \&Genesis::Hook::_seal_custody::Openbao::seal_holder_errors;
 
 # Throwaway values: the fingerprints are made up, and the keys are base64
 # of plain words, since the kit passes the key through without parsing it.

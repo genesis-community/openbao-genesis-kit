@@ -90,7 +90,7 @@ package main;
 
 {
 	no warnings 'redefine', 'once';
-	*Genesis::Hook::Openbao::SealCustody::_lookup_name = sub { return () };
+	*Genesis::Hook::_seal_custody::Openbao::_lookup_name = sub { return () };
 	*Service::Vault::find_by_target = sub { return () };
 }
 
